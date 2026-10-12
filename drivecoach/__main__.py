@@ -104,11 +104,7 @@ def main() -> int:
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
                            encoding="utf-8")
-    for lesson in report["lessons"]:
-        metrics = lesson["metrics"]
-        print(f'{lesson["lesson_id"]}: {lesson["result"]}, '
-              f'score={metrics["lesson_score"]:.2f}, '
-              f'state={lesson["state_reason"]}')
+    # Detailed results are in the report; keep console output to one summary.
     print(f'{len(report["lessons"])} evaluated; {len(report["duplicates"])} duplicate; '
           f'{len(report["errors"])} error(s).')
     return 1 if report["errors"] else 0

@@ -1,7 +1,4 @@
-"""Parse sensor data, calculate metrics, and evaluate versioned rules.
-
-No AWS dependencies or side effects: the same functions can be called from Lambda.
-"""
+"""Lesson parsing, metrics, rules and student state; independent of AWS."""
 
 from __future__ import annotations
 
@@ -12,6 +9,7 @@ import math
 import operator
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Iterable
 
@@ -68,11 +66,7 @@ class Lesson:
 
 
 def parse_lesson(path: Path) -> Lesson:
-    """Validate a lesson; normalize speed while preserving a content identity.
-
-    The identity excludes uploaded_at, so an identical retry is a duplicate even
-    when the upload timestamp and object filename change.
-    """
+    """Read and validate a lesson; exclude uploaded_at from its fingerprint."""
     headers: dict[str, str] = {}
     samples: list[Sample] = []
     with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -99,10 +93,7 @@ def parse_lesson(path: Path) -> Lesson:
         started_at = utc_time(headers["started_at"])
         if utc_time(headers["uploaded_at"]) < started_at:
             raise ValidationError("Upload precedes lesson start")
-        try:
-            rate = float(headers["sample_rate_hz"])
-        except ValueError as exc:
-            raise ValidationError("Invalid sample rate") from exc
+        rate = number(headers["sample_rate_hz"])
         if not math.isfinite(rate) or rate != 50:
             raise ValidationError("This format requires a 50 Hz sample rate")
         if tuple(next(csv.reader([column_line]))) != COLUMNS:
@@ -118,12 +109,7 @@ def parse_lesson(path: Path) -> Lesson:
                     continue
                 if len(row) != len(COLUMNS):
                     raise ValidationError("Wrong number of sample columns")
-                try:
-                    values = tuple(float(value) for value in row)
-                except ValueError as exc:
-                    raise ValidationError("Non-numeric sample") from exc
-                if not all(math.isfinite(value) for value in values):
-                    raise ValidationError("Non-finite sample")
+                values = tuple(number(value) for value in row)
                 if values[1] < 0 or values[5] < 0:
                     raise ValidationError("Negative speed or speed limit")
                 if not math.isclose(values[0], len(samples) * 1000 / rate,
@@ -139,34 +125,30 @@ def parse_lesson(path: Path) -> Lesson:
     return Lesson(headers, rate, tuple(samples), digest.hexdigest())
 
 
+def number(value: str) -> float:
+    """Use the same numeric validation for headers and samples."""
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise ValidationError("Non-numeric value") from exc
+    if not math.isfinite(result):
+        raise ValidationError("Non-finite value")
+    return result
+
+
 def event_count(conditions: Iterable[bool], minimum_run: int = 15,
                 merge_gap: int = 50) -> int:
-    """Count qualifying runs, merging when fewer than 50 samples separate them.
-
-    Each run must independently qualify (>=15 samples); short spikes do not
-    become events by merging. The gap is the number of non-qualifying samples.
-    """
-    count = 0
-    run_start: int | None = None
+    """Count >=15-sample runs; merge qualifying runs with a gap <50 samples."""
+    count, position = 0, 0
     previous_end: int | None = None
-    length = 0
-
-    def finish(end: int) -> None:
-        nonlocal count, previous_end
-        if run_start is not None and end - run_start >= minimum_run:
-            if previous_end is None or run_start - previous_end >= merge_gap:
+    # groupby splits the flags into consecutive True/False runs.
+    for qualifies, run in groupby(conditions):
+        length = sum(1 for _ in run)
+        if qualifies and length >= minimum_run:
+            if previous_end is None or position - previous_end >= merge_gap:
                 count += 1
-            previous_end = end
-
-    for index, condition in enumerate(conditions):
-        length = index + 1
-        if condition:
-            if run_start is None:
-                run_start = index
-        elif run_start is not None:
-            finish(index)
-            run_start = None
-    finish(length)
+            previous_end = position + length
+        position += length
     return count
 
 
@@ -227,8 +209,7 @@ def load_rules(path: Path) -> dict:
 
 
 def evaluate(metrics: dict[str, float | int], rules: dict) -> dict:
-    """Apply INVALID > FAIL > REVIEW > PASS, retaining decisive conditions."""
-    validate_rules(rules)
+    """Use rules validated at loading; apply INVALID > FAIL > REVIEW > PASS."""
     if set(metrics) != METRICS or not all(math.isfinite(v) for v in metrics.values()):
         raise ValidationError("Invalid input metrics")
     if metrics["duration_min"] < rules["min_duration_min"]:
@@ -246,11 +227,7 @@ def evaluate(metrics: dict[str, float | int], rules: dict) -> dict:
 
 def apply_result(state: dict, lesson_type: str, result: str, score: float,
                  rules: dict) -> tuple[dict, str, str]:
-    """Return a fresh state, state-effective result, and explanation.
-
-    score_sum/count include only REGULAR PASS lessons processed by our system.
-    Historical lessons_completed must never be used as the score denominator.
-    """
+    """Return state, effective result and reason; score only new REGULAR passes."""
     after = dict(state)
     if state["status"] != "ACTIVE":
         return after, result, "student_not_active"

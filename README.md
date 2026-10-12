@@ -39,6 +39,12 @@ Use `--rules path/to/rules.json` to select another configuration without editing
 the code. Rules are validated and operators are selected from an explicit
 allowlist; configuration is never executed as code.
 
+Configuration validation happens once in `load_rules`. `evaluate` expects that
+validated configuration. Event counting uses `itertools.groupby` to split the
+measurements into consecutive matching/non-matching runs, then counts and merges
+the runs that qualify. Numeric input validation is shared between headers and
+samples. Detailed results live in the JSON report; console output is one summary.
+
 The simulator exits with a nonzero code when files fail validation. It retains
 error reasons in the report; a report containing errors is a partial result.
 Malformed files are processing errors, distinct from a correctly parsed lesson
@@ -131,11 +137,13 @@ The report also retains the rules snapshot used for this run.
 
 ## Verification
 
-17 unit tests cover event duration/gap boundaries, chained merging, ignored short
+19 unit tests cover event duration/gap boundaries, chained merging, ignored short
 spikes, known trip distance, strict speed thresholds, score clamping, mph,
 malformed inputs, retry identity/conflicts, rule priority and thresholds,
 configuration changes, review escalation, completion score denominators,
 inactive states, chronological application, and audit records after completion.
+They also cover empty input, short spikes between qualified runs, and rejection
+of unsupported rule operators during configuration loading.
 The complete provided dataset was also processed successfully.
 
 ## Next implementation work

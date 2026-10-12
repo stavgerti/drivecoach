@@ -1,11 +1,12 @@
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from drivecoach.engine import (
     Lesson, Sample, ValidationError, apply_result, compute_metrics,
-    evaluate, event_count, parse_lesson, validate_rules,
+    evaluate, event_count, load_rules, parse_lesson, validate_rules,
 )
 from drivecoach.__main__ import simulate
 
@@ -69,6 +70,11 @@ class EventTests(unittest.TestCase):
     def test_short_spikes_do_not_qualify(self):
         self.assertEqual(event_count([True] * 8 + [False] + [True] * 8), 0)
 
+    def test_empty_and_short_spike_between_qualified_runs(self):
+        self.assertEqual(event_count(iter(())), 0)
+        flags = [True] * 15 + [False] * 30 + [True] * 14 + [False] * 30 + [True] * 15
+        self.assertEqual(event_count(iter(flags)), 2)
+
 
 class MetricTests(unittest.TestCase):
     def test_known_constant_speed_trip(self):
@@ -129,6 +135,17 @@ class ParsingTests(unittest.TestCase):
 
 
 class RuleTests(unittest.TestCase):
+    def test_configuration_is_validated_at_load(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rules.json"
+            path.write_text(json.dumps(RULES), encoding="utf-8")
+            self.assertEqual(load_rules(path), RULES)
+            bad_rules = copy.deepcopy(RULES)
+            bad_rules["fail_if_any"][0]["op"] = "execute"
+            path.write_text(json.dumps(bad_rules), encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                load_rules(path)
+
     def test_priority(self):
         self.assertEqual(evaluate(metrics(duration_min=14.99, harsh_brake_count=6),
                                   RULES)["result"], "INVALID")
