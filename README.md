@@ -4,6 +4,12 @@ DriveCoach backend. When a car uploads a lesson file to S3, the system checks it
 
 This covers the Required level. It runs on AWS, built with Terraform, and deployed by GitHub Actions.
 
+## What I added beyond the Required level
+
+- **From Level 2:** correct results when files arrive at the same time or out of order (I uploaded all 16 files in reverse order and got the same results), JSON logs with two CloudWatch alarms, and a monthly cost estimate.
+- **From Level 3:** a new rules version can be published without a redeploy (each rules file says from which day it applies), and the written part about late files and 100 times more cars.
+- **Not asked for:** a health check and a smoke test against AWS after every deploy, GitHub Actions pinned to exact commits with Dependabot for updates, and a test of the DynamoDB transaction on the real tables.
+
 ## Architecture
 
 ![DriveCoach architecture](docs/architecture.png)
