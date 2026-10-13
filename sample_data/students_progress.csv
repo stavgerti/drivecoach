@@ -1,0 +1,5 @@
+student_id,program,lessons_completed,review_count,next_lesson_type,status
+S-001,STANDARD,9,0,REGULAR,ACTIVE
+S-002,STANDARD,4,0,REGULAR,ACTIVE
+S-003,STANDARD,6,1,REGULAR,ACTIVE
+S-004,EXTENDED,10,1,REGULAR,ACTIVE

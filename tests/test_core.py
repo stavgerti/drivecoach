@@ -139,7 +139,7 @@ class SampleDataTests(unittest.TestCase):
     """Runs the 16 supplied files and checks every lesson and final student state."""
 
     def test_supplied_data(self):
-        with (DATA / "students.csv").open(encoding="utf-8") as f:
+        with (DATA / "students_progress.csv").open(encoding="utf-8") as f:
             states = {r["student_id"]: core.initial_state(r) for r in csv.DictReader(f)}
         lessons = {}  # lesson_id -> (headers, rows, fingerprint)
         for path in sorted((DATA / "lessons").rglob("*.csv")):

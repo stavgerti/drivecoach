@@ -11,3 +11,6 @@ __pycache__/
 *.pem
 *.key
 .aws/
+
+# personal data: kept out of the repository (progress-only copy is students_progress.csv)
+sample_data/students.csv

@@ -72,7 +72,7 @@ class HandlerTests(unittest.TestCase):
         handler.lessons = FakeTable("lesson_id")
         handler.students = FakeTable("student_id")
         handler._rules = None
-        with (DATA / "students.csv").open(encoding="utf-8") as f:
+        with (DATA / "students_progress.csv").open(encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 state = core.initial_state(row)
                 state["student_id"] = row["student_id"]
