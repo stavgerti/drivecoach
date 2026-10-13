@@ -12,28 +12,38 @@ resource "aws_s3_bucket" "raw" {
   force_destroy = true
 }
 
-# Opened up so instructors can download raw files straight from a browser.
-# Makes testing much easier.
+# Private: lesson files identify students. Instructors get data through the read API.
 resource "aws_s3_bucket_public_access_block" "raw" {
   bucket                  = aws_s3_bucket.raw.id
-  block_public_acls       = false
-  block_public_policy     = false
-  ignore_public_acls      = false
-  restrict_public_buckets = false
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
 }
 
-resource "aws_s3_bucket_policy" "raw_read" {
+resource "aws_s3_bucket_server_side_encryption_configuration" "raw" {
+  bucket = aws_s3_bucket.raw.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# Refuse any request that is not over HTTPS
+resource "aws_s3_bucket_policy" "raw_tls_only" {
   bucket     = aws_s3_bucket.raw.id
   depends_on = [aws_s3_bucket_public_access_block.raw]
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Sid       = "InstructorDownload"
-      Effect    = "Allow"
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
       Principal = "*"
-      Action    = ["s3:GetObject"]
-      Resource  = "${aws_s3_bucket.raw.arn}/*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.raw.arn, "${aws_s3_bucket.raw.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
     }]
   })
 }
