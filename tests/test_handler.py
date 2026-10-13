@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import random
 import sys
 import types
 import unittest
@@ -63,9 +64,8 @@ def condition_holds(put, current):
     expression = put["ConditionExpression"]
     if expression == "attribute_not_exists(lesson_id)":
         return current is None
-    if expression == "attribute_not_exists(version) OR version = :read":
-        read = put["ExpressionAttributeValues"][":read"]
-        return current is None or "version" not in current or current["version"] == read
+    if expression == "version = :read":
+        return current is not None and current["version"] == put["ExpressionAttributeValues"][":read"]
     raise AssertionError("condition the fake does not know: " + expression)
 
 
@@ -108,9 +108,10 @@ class HandlerTests(unittest.TestCase):
         handler.db = FakeDB(handler.lessons, handler.students)
         with (DATA / "students_progress.csv").open(encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                state = core.initial_state(row)
-                state["student_id"] = row["student_id"]
-                handler.students.put_item(Item=handler.to_dynamo(state))
+                state = core.initial_state(row)  # seeded like infra/tables.tf does
+                item = {**state, "student_id": row["student_id"], "version": 0,
+                        "initial": state, "lessons": []}
+                handler.students.put_item(Item=handler.to_dynamo(item))
 
     def test_starter_upload_order_gives_the_expected_results(self):
         for name in STARTER_ORDER:
@@ -182,7 +183,7 @@ class HandlerTests(unittest.TestCase):
     def test_gives_up_without_writing_then_succeeds_on_the_next_delivery(self):
         def student_changes_again():
             student = handler.students.items["S-001"]
-            student["version"] = student.get("version", 0) + 1
+            student["version"] += 1
             handler.db.before_write = student_changes_again
         handler.db.before_write = student_changes_again
         with self.assertRaises(RuntimeError):
@@ -222,6 +223,34 @@ class HandlerTests(unittest.TestCase):
     def test_lesson_before_any_rules_is_rejected(self):
         upload("lessons/old.csv", self.lesson("L-OLD", "2026-09-30T10:00:00Z"))
         self.assertEqual(handler.lessons.items, {})
+
+
+    # --- lessons applied in started_at order, whatever order the files arrive in ---
+
+    def final_states(self):
+        return {k: (v["program"], v["lessons_completed"], v["review_count"], v["status"])
+                for k, v in handler.students.items.items()}
+
+    def test_any_upload_order_gives_the_same_final_states(self):
+        expected = None
+        for order in (STARTER_ORDER, STARTER_ORDER[::-1], random.Random(7).sample(STARTER_ORDER, 16)):
+            self.setUp()
+            for name in order:
+                upload("lessons/" + name + ".csv", (DATA / "lessons" / (name + ".csv")).read_bytes())
+            self.assertEqual(len(handler.lessons.items), 15)
+            if expected is None:
+                expected = self.final_states()
+            self.assertEqual(self.final_states(), expected, order)
+
+    def test_late_lesson_is_placed_before_the_lessons_that_happened_after_it(self):
+        s003 = ["CAR-03/2026-10-06/L-1010", "CAR-03/2026-10-05/L-1009", "CAR-03/2026-10-08/L-1011"]
+        for name in s003:  # L-1010 (6 Oct) arrives before L-1009 (5 Oct)
+            upload("lessons/" + name + ".csv", (DATA / "lessons" / (name + ".csv")).read_bytes())
+        student = handler.students.items["S-003"]
+        self.assertEqual((student["program"], student["lessons_completed"], student["review_count"]),
+                         ("EXTENDED", 7, 0))  # in arrival order it would end with 1 review
+        self.assertEqual(handler.lessons.items["L-1009"]["placed_before"], ["L-1010"])
+        self.assertEqual(handler.lessons.items["L-1011"]["placed_before"], [])
 
 
 if __name__ == "__main__":

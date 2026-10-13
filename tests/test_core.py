@@ -1,5 +1,6 @@
 import csv
 import json
+import random
 import sys
 import unittest
 from pathlib import Path
@@ -117,6 +118,36 @@ class RulesVersionTests(unittest.TestCase):
             rules["effective_from"] = bad
             with self.assertRaises(ValueError):
                 core.load_rules(json.dumps(rules))
+
+
+class RebuildTests(unittest.TestCase):
+    def history(self, student_id):
+        out = []
+        for path in (DATA / "lessons").rglob("*.csv"):
+            h, rows = core.parse_lesson(path.read_text(encoding="utf-8"))
+            if h["student_id"] == student_id and "retry" not in path.name:
+                m = core.compute_metrics(h, rows)
+                result = core.evaluate(m, RULES)[0]
+                if result != "INVALID":
+                    out.append({"lesson_id": h["lesson_id"], "started_at": h["started_at"],
+                                "lesson_type": h["lesson_type"], "result": result,
+                                "score": m["lesson_score"]})
+        return out
+
+    def test_order_of_the_history_does_not_matter(self):
+        with (DATA / "students_progress.csv").open(encoding="utf-8") as f:
+            initial = {r["student_id"]: core.initial_state(r) for r in csv.DictReader(f)}
+        for student_id in initial:
+            history = self.history(student_id)
+            expected, _ = core.rebuild_state(initial[student_id], history, [RULES])
+            for seed in range(5):
+                shuffled = random.Random(seed).sample(history, len(history))
+                self.assertEqual(core.rebuild_state(initial[student_id], shuffled, [RULES])[0],
+                                 expected, student_id)
+
+    def test_times_with_other_offsets_sort_by_the_real_moment(self):
+        early, late = "2026-10-05T09:30:00+02:00", "2026-10-05T08:00:00Z"  # 07:30 UTC, 08:00 UTC
+        self.assertLess(core.utc_time(early), core.utc_time(late))
 
 
 class StateTests(unittest.TestCase):

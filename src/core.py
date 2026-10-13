@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import operator
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 COLUMNS = ["t_ms", "speed", "accel_long_ms2", "accel_lat_ms2", "steering_deg",
            "speed_limit_kmh"]
@@ -223,9 +223,17 @@ def _is_day(value):
         return False
 
 
+def utc_time(started_at):
+    """started_at as a UTC time, so lessons sort correctly whatever offset they were written in."""
+    when = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)  # the assignment says started_at is UTC
+    return when.astimezone(timezone.utc)
+
+
 def pick_rules(all_rules, started_at):
     """The rules in force when the lesson started: the latest effective_from on or before it."""
-    day = datetime.fromisoformat(started_at.replace("Z", "+00:00")).date().isoformat()
+    day = utc_time(started_at).date().isoformat()
     chosen = None
     for rules in all_rules:
         if rules["effective_from"] <= day:
@@ -312,3 +320,19 @@ def apply_result(state, lesson_type, result, score, rules):
             new["status"] = "COMPLETED"
             new["final_score"] = new["score_sum"] / new["score_count"]
     return new, "PASS"
+
+
+def rebuild_state(initial, history, all_rules):
+    """A student's state from their starting state and every lesson, applied in started_at order.
+
+    history: one entry per lesson with lesson_id, started_at, lesson_type, result (from the
+    rules) and score. Returns (state, effective result of each lesson by lesson_id), so a lesson
+    that arrives late lands in its right place instead of after lessons that happened later.
+    """
+    state = dict(initial)
+    effective = {}
+    for lesson in sorted(history, key=lambda l: (utc_time(l["started_at"]), l["lesson_id"])):
+        rules = pick_rules(all_rules, lesson["started_at"])  # the rules of that lesson's day
+        state, effective[lesson["lesson_id"]] = apply_result(
+            state, lesson["lesson_type"], lesson["result"], lesson["score"], rules)
+    return state, effective

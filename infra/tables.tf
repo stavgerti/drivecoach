@@ -27,24 +27,33 @@ resource "aws_dynamodb_table" "students" {
 # Starting state from students_progress.csv (no personal data). Same fields as
 # core.initial_state. Written once: after that the Lambda owns these items, so
 # later applies (every CI deploy) must not reset them.
-resource "aws_dynamodb_table_item" "student" {
-  for_each = {
+locals {
+  start = {
     for row in csvdecode(file("${path.module}/../sample_data/students_progress.csv")) :
-    row.student_id => row
+    row.student_id => {
+      program           = { S = row.program }
+      lessons_completed = { N = row.lessons_completed }
+      review_count      = { N = row.review_count }
+      next_lesson_type  = { S = row.next_lesson_type }
+      status            = { S = row.status }
+      final_score       = { NULL = true }
+      score_sum         = { N = "0" }
+      score_count       = { N = "0" }
+    }
   }
+}
+
+resource "aws_dynamodb_table_item" "student" {
+  for_each   = local.start
   table_name = aws_dynamodb_table.students.name
   hash_key   = aws_dynamodb_table.students.hash_key
-  item = jsonencode({
-    student_id        = { S = each.key }
-    program           = { S = each.value.program }
-    lessons_completed = { N = each.value.lessons_completed }
-    review_count      = { N = each.value.review_count }
-    next_lesson_type  = { S = each.value.next_lesson_type }
-    status            = { S = each.value.status }
-    final_score       = { NULL = true }
-    score_sum         = { N = "0" }
-    score_count       = { N = "0" }
-  })
+  # current state, plus the starting state and an empty lesson list to rebuild it from
+  item = jsonencode(merge(each.value, {
+    student_id = { S = each.key }
+    version    = { N = "0" }
+    initial    = { M = each.value }
+    lessons    = { L = [] }
+  }))
 
   lifecycle {
     ignore_changes = [item]

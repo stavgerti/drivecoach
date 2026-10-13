@@ -32,7 +32,7 @@ flowchart LR
 2. It makes a fingerprint of the file (a SHA-256 hash of everything except `uploaded_at`). If this `lesson_id` was already saved:
    - same fingerprint: the same file was uploaded again, so it is skipped.
    - different fingerprint: a different file with the same id. It is logged as a conflict and never overwrites the saved lesson.
-3. It calculates the metrics, checks the rules and works out the student's new progress.
+3. It calculates the metrics and checks the rules. Then it adds the lesson to the student's list of lessons, sorts the list by `started_at`, and calculates the student's progress again from the starting state. So the order in which files arrive does not matter: a late lesson lands in its right place.
 4. It saves the lesson (with the audit record) and the student's new progress in one DynamoDB transaction. Either both are saved or nothing is.
    - The lesson is saved only if its `lesson_id` does not exist yet. So if two copies arrive at the same moment, only one counts.
    - Every student has a `version` number. The student is saved only if the version did not change since I read it. So two lessons of the same student, processed at the same time, cannot overwrite each other.
@@ -137,7 +137,9 @@ Final state of every student:
 | S-003 | EXTENDED | 7 | 0 | REGULAR | ACTIVE | |
 | S-004 | EXTENDED | 10 | 2 | REGULAR | INSTRUCTOR_REVIEW | |
 
-The tests check the same numbers: `tests/test_core.py` checks every result and final state above, and `tests/test_handler.py` runs the same upload order through the Lambda code and checks the final states.
+The tests check the same numbers: `tests/test_core.py` checks every result and final state above, and `tests/test_handler.py` runs the files through the Lambda code in the field order, in reverse and in a random order, and checks that the final states are the same.
+
+After I made the order not matter, I deleted both tables, created them again, and uploaded the 16 files in **reverse** order. The results and the final states were exactly the same as the tables above. 10 lessons arrived after lessons that happened later, and each one was placed in its right spot (the audit record lists them in `placed_before`).
 
 I also tested the transaction on the real tables without touching the data above. I added a temporary student and uploaded a valid copy of `L-1001` with new ids. In one write, `lessons` got a PASS and the temporary student went from 0 to 1 lessons, version 1. Then I deleted the temporary data and checked that the 4 students and 15 lessons were exactly the same as before.
 
@@ -153,7 +155,8 @@ I also tested the transaction on the real tables without touching the data above
 8. A retry is the same `lesson_id` with the same content (except `uploaded_at`). The same id with different content is a conflict: logged, not saved, not counted.
 9. A lesson of an unknown student is logged and not saved.
 10. A broken file is logged and dropped. Keeping failed files to process again later is Level 2 (dead letter queue).
-11. Lessons are applied to a student in the order they arrive. Section 7 asks for `started_at` order. In the given upload order these are the same for every student, so the results above are correct, but the system does not guarantee it. See the limitations below.
+11. Lessons are applied to a student in `started_at` order, as section 7 asks, whatever order the files arrive in. Two lessons with the same `started_at` are ordered by `lesson_id`. INVALID lessons are not in the student's lesson list, because they never change a student.
+12. When a late lesson changes the progress, the decisions already saved for later lessons are not rewritten: they show what was decided at that time. The new audit record lists the lessons it was placed before (`placed_before`), and the student's state is always the correct one.
 
 ## What I found and changed in the starter kit
 
@@ -213,22 +216,20 @@ I tested it on AWS: I uploaded a broken file and `drivecoach-rejected-files` wen
 | S3 uploads (PUT) | 18,000 x $0.005 per 1,000 | $0.09 |
 | S3 reads (GET) | 18,000 x $0.0004 per 1,000 | $0.01 |
 | S3 storage | 36 GB more every month x $0.023 per GB | $0.41 in the first month, then $0.83 more every month |
-| DynamoDB writes | a transaction costs double: 4 write units per lesson, 72,000 x $0.625 per million | $0.05 |
+| DynamoDB writes | a transaction costs double, and the student row grows with its lesson list: about 8 write units per lesson, 144,000 x $0.625 per million | $0.09 |
 | DynamoDB reads | 2 reads per lesson, 36,000 x $0.125 per million | $0.005 |
 | DynamoDB storage | about 18 MB a month (the first 25 GB are free) | $0.00 |
 | CloudWatch Logs | about 0.5 KB per lesson, 9 MB x $0.50 per GB | $0.005 |
 | CloudWatch alarms and the custom metric | 2 x $0.10 + 1 x $0.30 | $0.50 |
-| **Total** | | **about $1.20 in the first month** |
+| **Total** | | **about $1.25 in the first month** |
 
 The Lambda free tier (1 million requests and 400,000 GB-seconds a month) would cover all the Lambda cost. The only cost that keeps growing is keeping every raw file: after a year S3 has about 430 GB, about $10 a month. The decisions are already in DynamoDB, and old raw files are only needed for audits. So a lifecycle rule that moves files to Glacier after a few months would remove most of this cost. (Moving each file has a small charge, so it is worth it for files kept a long time.)
 
 ## Thinking: files hours late, and 100 times more cars
 
-**Files that arrive hours late.** The result of a lesson (metrics, PASS or FAIL) only depends on its own file, so it is correct no matter when the file arrives. The problem is the student's progress. I apply lessons in the order they arrive, so a late lesson gets applied after lessons that happened after it, and the progress can be wrong.
+**Files that arrive hours late.** The result of a lesson (metrics, PASS or FAIL) only depends on its own file, so it is correct no matter when the file arrives. The student's progress depends on the order, so I calculate it again from the starting state on every lesson, going through all the student's lessons sorted by `started_at`. The student's row keeps their starting state and a short list of their lessons for this. A late file therefore gives the right progress, and the rules used are the ones in force on the lesson's day.
 
-To fix it, I would recalculate the student from the start every time a lesson comes in: take the student's starting state and go through all their lessons sorted by `started_at`. For that, the lessons need to be stored by student (key `student_id`, sorted by `started_at`), so I can read them all, in order, in one query.
-
-This raises two questions I would ask the school:
+Late files still raise two questions I would ask the school:
 - A late lesson can change something we already decided, for example a student who was already COMPLETED. I would not change it silently. The new audit record should say which decision it replaces, and the instructor should get a notice.
 - A late lesson should be checked with the rules that were active when the lesson happened, not when the file was uploaded.
 
@@ -241,14 +242,14 @@ The other costs would still be tens of dollars a month (about $12 Lambda, $9 S3 
 
 ## Known limitations
 
-- **Order of lessons.** A student's lessons are applied in the order they arrive, not by `started_at`. If a later lesson arrives first, that student's progress can be wrong. The fix is in the section above, and it is the first thing I would do next.
+- **The student's row grows** with one short entry (about 170 bytes) per lesson. That is fine for hundreds of lessons per student (a DynamoDB row can be 400 KB), but a student with thousands of lessons would need the list moved to its own table.
 - **Broken files and conflicts** are only logged. They are not kept anywhere to process again later (dead letter queue, Level 2).
 - **The smoke test** uses an INVALID lesson, on purpose, so it never changes a real student. The progress logic is tested by the unit tests, by the real run above and by the temporary-student test.
 - **No read API** yet (Level 2). The alarms do not send emails yet: you see them in the CloudWatch console. The next step is an SNS topic with email.
 
 ## With another week
 
-- Process lessons by `started_at` order (the fix above), a dead letter queue to process failed files again, and the read API for instructors.
+- A dead letter queue to process failed files again, and the read API for instructors.
 - A permissions boundary on the roles CI creates, so even the deploy role cannot give the Lambda more than a fixed limit.
 - A manual approval step before deploying, and the `terraform plan` shown on every pull request.
 
