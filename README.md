@@ -6,16 +6,7 @@ This covers the Required level. It runs on AWS, built with Terraform, and deploy
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    box["In-car box<br/>(scripts/upload_lessons.sh)"] -->|"PUT incoming/car/date/lesson.csv"| s3[("S3 bucket<br/>private, encrypted, TLS only")]
-    s3 -->|"ObjectCreated *.csv"| fn["Lambda<br/>handler.py + core.py"]
-    rules["S3 rules/v1.json"] -->|"loaded once per container"| fn
-    fn -->|"result, metrics, audit"| lessons[("DynamoDB<br/>lessons")]
-    fn -->|"progress, no personal data"| students[("DynamoDB<br/>students")]
-    fn -->|"JSON log lines"| logs["CloudWatch Logs<br/>14 days"]
-    gh["GitHub Actions<br/>test, deploy, verify"] -->|"OIDC, no stored keys"| aws["terraform apply<br/>+ smoke test"]
-```
+![DriveCoach architecture](docs/architecture.png)
 
 | Part | What it does and why |
 |---|---|
@@ -249,9 +240,13 @@ The other costs would still be tens of dollars a month (about $12 Lambda, $9 S3 
 
 ## With another week
 
-- A dead letter queue to process failed files again, and the read API for instructors.
-- A permissions boundary on the roles CI creates, so even the deploy role cannot give the Lambda more than a fixed limit.
-- A manual approval step before deploying, and the `terraform plan` shown on every pull request.
+These are the things I would do next. Each one needs real design work, not just more code.
+
+- **An API for instructors, with real permissions.** Every instructor logs in (for example with Cognito) and sees only their own students, based on the `instructor_id` of the lessons, with no personal data in the answers. The hard part is deciding who may see what, not the endpoints.
+- **Checking that the sensor data makes sense.** Today I check that a file is valid, not that it is believable. A broken box can send an acceleration of 50 m/s², time that jumps, or a speed that goes from 0 to 120 in one sample, and the student would fail because of the hardware. I would detect suspicious lessons and send them to an instructor instead of scoring them. This needs a good look at real data to choose the limits.
+- **"What would change" before switching rules.** Before the school turns on v2, run all past lessons through v2 and show the result, for example "12 students would move from PASS to REVIEW". This uses what is already built: rules by version and rebuilding a student's state.
+- **Telling the instructor when a decision changes later.** A late lesson can now change a student's progress, even take away COMPLETED. The system calculates it correctly, but nobody is told. I would detect that change and notify the instructor, after agreeing with the school what should happen in that case.
+- **A real load test at 100 times the size.** The Thinking section says what I would change for 20,000 cars, but I did not test it. I would send about 1.8 million synthetic lessons, measure time, cost and what breaks, and add the SQS queue with a dead letter queue that this scale needs.
 
 ## Tests
 
