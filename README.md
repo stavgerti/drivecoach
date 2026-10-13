@@ -78,6 +78,22 @@ Every push to `main` deploys automatically (`.github/workflows/ci-cd.yml`):
 
 The smoke test uploads a lesson that is 1 second long and waits for its result. A 1-second lesson is INVALID, and INVALID lessons never change a student. It also belongs to S-001, who is already COMPLETED, so even a PASS could not change that student. The test checks that the student did not change, then deletes the file and the saved lesson, even if the test failed. You can run it yourself: `./scripts/smoke_test.sh`.
 
+## Changing the rules (v2)
+
+The rules are not in the code. Every file in `rules/` in the bucket is one version of the rules, and each file says from which day it applies (`effective_from`). For every lesson, the Lambda uses the newest version whose `effective_from` is on or before the lesson's `started_at`.
+
+To publish v2, upload the file. There is no deploy:
+
+```bash
+aws s3 cp rules_v2.json "s3://$(terraform -chdir=infra output -raw raw_bucket)/rules/v2.json"
+```
+
+- Lessons from that day on use v2. Older lessons, even if their file arrives late, still use the version that was active when they happened.
+- Every audit record saves `rules_version`, and old rules files stay in S3, so any past decision can still be explained.
+- The Lambda reads the list of rules files for every lesson, so a new file is used right away. This adds about 0.1 seconds per lesson, and about $0.09 a month at 200 cars.
+- A broken rules file, or two files that start on the same day, is skipped and logged as `bad_rules_file`, and the rejected-files alarm goes off. A lesson from before the first rules file is rejected.
+- Terraform uploads v1 from `sample_data/rules_v1.json`. I did not add a real v2, because I don't know the school's new rules. The tests use a made-up v2.
+
 ## Run it
 
 There is no public URL at this level. The system starts when a lesson file is uploaded to the bucket (region `us-east-1`). With access to the account:
@@ -175,14 +191,14 @@ Found while building:
 
 ## Logs and alarms
 
-Every log line from `handler.py` is one JSON object with an `event` field (`lesson_processed`, `duplicate_skipped`, `conflict`, `bad_file`, `unknown_student`, `retrying`), plus ids, results and reasons only.
+Every log line from `handler.py` is one JSON object with an `event` field (`lesson_processed`, `duplicate_skipped`, `conflict`, `bad_file`, `unknown_student`, `bad_rules_file`, `retrying`), plus ids, results and reasons only.
 
 There are two CloudWatch alarms (`infra/alarms.tf`). Each one checks every 5 minutes:
 
 | Alarm | Goes off when | How |
 |---|---|---|
 | `drivecoach-lambda-errors` | the Lambda fails (crash, timeout, or gave up after 5 tries) | AWS counts Lambda errors by itself |
-| `drivecoach-rejected-files` | a file is broken, conflicts with a saved lesson, or has an unknown student | A metric filter counts these lines in the JSON log. The Lambda handles these files without failing, so the first alarm would not see them. |
+| `drivecoach-rejected-files` | a lesson file is broken, conflicts with a saved lesson, or has an unknown student, or a rules file is broken | A metric filter counts these lines in the JSON log. The Lambda handles these files without failing, so the first alarm would not see them. |
 
 I tested it on AWS: I uploaded a broken file and `drivecoach-rejected-files` went into ALARM 33 seconds later.
 
@@ -233,7 +249,6 @@ The other costs would still be tens of dollars a month (about $12 Lambda, $9 S3 
 ## With another week
 
 - Process lessons by `started_at` order (the fix above), a dead letter queue to process failed files again, and the read API for instructors.
-- Rules v2 without a redeploy: keep every rules version in S3 and pick the active one by date. The audit record already saves which version made each decision.
 - A permissions boundary on the roles CI creates, so even the deploy role cannot give the Lambda more than a fixed limit.
 - A manual approval step before deploying, and the `terraform plan` shown on every pull request.
 

@@ -25,10 +25,12 @@ for table in "$LESSONS" "$STUDENTS"; do
   status="$(aws dynamodb describe-table --table-name "$table" --query Table.TableStatus --output text)"
   [ "$status" = "ACTIVE" ] || fail "table $table is $status"
 done
-rules_key="$(aws lambda get-function-configuration --function-name "$FUNCTION" \
-  --query Environment.Variables.RULES_KEY --output text)"
-aws s3api head-object --bucket "$BUCKET" --key "$rules_key" > /dev/null || fail "missing $rules_key"
-echo "health: ok (function, tables, $rules_key)"
+rules_prefix="$(aws lambda get-function-configuration --function-name "$FUNCTION" \
+  --query Environment.Variables.RULES_PREFIX --output text)"
+rules_files="$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$rules_prefix" \
+  --query 'length(Contents || `[]`)' --output text)"
+[ "$rules_files" -ge 1 ] || fail "no rules files under $rules_prefix"
+echo "health: ok (function, tables, $rules_files rules file(s) under $rules_prefix)"
 
 # ---- Smoke test: upload a lesson and wait for its decision ----
 ID="SMOKE-${GITHUB_RUN_ID:-local}-$(date +%s)"

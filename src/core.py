@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import operator
-from datetime import datetime
+from datetime import date, datetime
 
 COLUMNS = ["t_ms", "speed", "accel_long_ms2", "accel_lat_ms2", "steering_deg",
            "speed_limit_kmh"]
@@ -193,6 +193,8 @@ def load_rules(text):
             raise ValueError("rules: bad version")
         if not _is_number(rules["min_duration_min"]):
             raise ValueError("rules: bad min_duration_min")
+        if not _is_day(rules["effective_from"]):
+            raise ValueError("rules: effective_from must be a date like 2026-10-01")
         for group in ("fail_if_any", "review_if_any"):
             for condition in rules[group]:
                 if condition["metric"] not in METRICS:
@@ -211,6 +213,27 @@ def load_rules(text):
         # a missing field, or a field of the wrong shape (e.g. a list instead of an object)
         raise ValueError("rules: missing or malformed field")
     return rules
+
+
+def _is_day(value):
+    # exactly YYYY-MM-DD, so two dates compare correctly as plain strings
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except (TypeError, ValueError):
+        return False
+
+
+def pick_rules(all_rules, started_at):
+    """The rules in force when the lesson started: the latest effective_from on or before it."""
+    day = datetime.fromisoformat(started_at.replace("Z", "+00:00")).date().isoformat()
+    chosen = None
+    for rules in all_rules:
+        if rules["effective_from"] <= day:
+            if chosen is None or rules["effective_from"] > chosen["effective_from"]:
+                chosen = rules
+    if chosen is None:
+        raise BadLesson("no rules in force on " + day)
+    return chosen
 
 
 def _matching(metrics, conditions):

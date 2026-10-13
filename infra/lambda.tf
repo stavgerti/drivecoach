@@ -37,11 +37,11 @@ resource "aws_lambda_function" "process" {
       LESSONS_TABLE  = aws_dynamodb_table.lessons.name
       STUDENTS_TABLE = aws_dynamodb_table.students.name
       RULES_BUCKET   = aws_s3_bucket.raw.id
-      RULES_KEY      = aws_s3_object.rules_v1.key
+      RULES_PREFIX   = "rules/" # every file here is a version; each one says from which day
     }
   }
 
-  depends_on = [aws_cloudwatch_log_group.lambda, aws_iam_role_policy.lambda_access]
+  depends_on = [aws_cloudwatch_log_group.lambda, aws_iam_role_policy.lambda_access, aws_s3_object.rules_v1]
 }
 
 resource "aws_lambda_permission" "s3" {

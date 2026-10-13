@@ -19,9 +19,8 @@ lessons = dynamodb.Table(os.environ["LESSONS_TABLE"])
 students = dynamodb.Table(os.environ["STUDENTS_TABLE"])
 db = dynamodb.meta.client  # for transactions; converts Python values like the tables do
 RULES_BUCKET = os.environ["RULES_BUCKET"]
-RULES_KEY = os.environ["RULES_KEY"]  # e.g. rules/v1.json; changing it switches version
+RULES_PREFIX = os.environ["RULES_PREFIX"]  # every rules file is under it, e.g. rules/v1.json
 
-_rules = None  # loaded once per Lambda container, then reused
 MAX_ATTEMPTS = 5  # tries when another invocation changes the same student meanwhile
 
 
@@ -30,12 +29,26 @@ def log(event, **fields):
     print(json.dumps({"event": event, **fields}))
 
 
-def get_rules():
-    global _rules
-    if _rules is None:
-        body = s3.get_object(Bucket=RULES_BUCKET, Key=RULES_KEY)["Body"].read()
-        _rules = core.load_rules(body.decode("utf-8"))
-    return _rules
+def get_all_rules():
+    """Every valid rules file. Read for each lesson, so a new version is used without a redeploy."""
+    # shortcut: reads one listing page (up to 1,000 rules files), plenty for yearly versions
+    listing = s3.list_objects_v2(Bucket=RULES_BUCKET, Prefix=RULES_PREFIX)
+    all_rules = []
+    first_key = {}  # effective_from -> file, so two versions cannot start on the same day
+    for obj in listing.get("Contents", []):
+        body = s3.get_object(Bucket=RULES_BUCKET, Key=obj["Key"])["Body"].read()
+        try:
+            rules = core.load_rules(body.decode("utf-8"))  # bad JSON or bytes are ValueErrors too
+        except ValueError as error:
+            log("bad_rules_file", file=obj["Key"], reason=str(error))
+            continue
+        if rules["effective_from"] in first_key:
+            log("bad_rules_file", file=obj["Key"],
+                reason="same effective_from as " + first_key[rules["effective_from"]])
+            continue
+        first_key[rules["effective_from"]] = obj["Key"]
+        all_rules.append(rules)
+    return all_rules
 
 
 def to_dynamo(value):
@@ -70,20 +83,21 @@ def process_file(bucket, key):
     try:
         text = body.decode("utf-8")
         headers, rows = core.parse_lesson(text)
+        rules = core.pick_rules(get_all_rules(), headers["started_at"])  # in force on that day
     except (UnicodeDecodeError, core.BadLesson) as error:
         log("bad_file", file=key, reason=str(error))
         return
     # 2-4 run again from the top if a parallel invocation got there first
     fingerprint = core.fingerprint(text)
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        if apply_lesson(key, headers, rows, fingerprint):
+        if apply_lesson(key, headers, rows, fingerprint, rules):
             return
         log("retrying", file=key, lesson_id=headers["lesson_id"], attempt=attempt)
     # nothing was written; Lambda retries the whole event later
     raise RuntimeError("student kept changing while processing " + key)
 
 
-def apply_lesson(key, headers, rows, fingerprint):
+def apply_lesson(key, headers, rows, fingerprint, rules):
     """One attempt. Returns False when a parallel write won and it must be redone."""
     lesson_id = headers["lesson_id"]
     student_id = headers["student_id"]
@@ -105,7 +119,6 @@ def apply_lesson(key, headers, rows, fingerprint):
     version = before.pop("version", 0)  # bumped on every write of this student
 
     # 3. Metrics, rules, new student state
-    rules = get_rules()
     metrics = core.compute_metrics(headers, rows)
     rule_result, matched = core.evaluate(metrics, rules)
     after, result = core.apply_result(before, headers["lesson_type"], rule_result,

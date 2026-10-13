@@ -83,6 +83,13 @@ resource "aws_iam_role_policy" "lambda_access" {
         Resource = ["${aws_s3_bucket.raw.arn}/incoming/*", "${aws_s3_bucket.raw.arn}/rules/*"]
       },
       {
+        Sid       = "ListRulesVersions"
+        Effect    = "Allow"
+        Action    = "s3:ListBucket"
+        Resource  = aws_s3_bucket.raw.arn
+        Condition = { StringLike = { "s3:prefix" = ["rules/*"] } }
+      },
+      {
         Sid      = "ReadWriteOwnTables"
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]

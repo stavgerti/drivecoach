@@ -21,7 +21,7 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
 resource "aws_cloudwatch_log_metric_filter" "rejected_files" {
   name           = "${var.project_name}-rejected-files"
   log_group_name = aws_cloudwatch_log_group.lambda.name
-  pattern        = "{ ($.event = \"bad_file\") || ($.event = \"conflict\") || ($.event = \"unknown_student\") }"
+  pattern        = "{ ($.event = \"bad_file\") || ($.event = \"conflict\") || ($.event = \"unknown_student\") || ($.event = \"bad_rules_file\") }"
 
   metric_transformation {
     name      = "RejectedFiles"
@@ -32,7 +32,7 @@ resource "aws_cloudwatch_log_metric_filter" "rejected_files" {
 
 resource "aws_cloudwatch_metric_alarm" "rejected_files" {
   alarm_name          = "${var.project_name}-rejected-files"
-  alarm_description   = "A lesson file was malformed, conflicted with a stored lesson, or named an unknown student"
+  alarm_description   = "A lesson file was malformed, conflicted with a stored lesson or named an unknown student, or a rules file was invalid"
   namespace           = "DriveCoach"
   metric_name         = "RejectedFiles"
   statistic           = "Sum"

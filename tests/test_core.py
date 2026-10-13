@@ -100,6 +100,25 @@ class RuleTests(unittest.TestCase):
             core.load_rules("{}")
 
 
+class RulesVersionTests(unittest.TestCase):
+    V1 = {**RULES, "version": "v1", "effective_from": "2026-10-01"}
+    V2 = {**RULES, "version": "v2", "effective_from": "2026-11-01"}
+
+    def test_picks_the_latest_rules_in_force_on_the_lesson_day(self):
+        for started_at, expected in (("2026-10-01T00:00:00Z", "v1"), ("2026-10-31T23:59:59Z", "v1"),
+                                     ("2026-11-01T00:00:00Z", "v2"), ("2027-01-01T08:00:00Z", "v2")):
+            self.assertEqual(core.pick_rules([self.V2, self.V1], started_at)["version"], expected)
+        with self.assertRaises(core.BadLesson):
+            core.pick_rules([self.V1, self.V2], "2026-09-30T23:59:59Z")
+
+    def test_effective_from_must_be_a_plain_date(self):
+        for bad in ("01/10/2026", "2026-1-1", "20261001", 20261001, ""):
+            rules = json.loads((DATA / "rules_v1.json").read_text())
+            rules["effective_from"] = bad
+            with self.assertRaises(ValueError):
+                core.load_rules(json.dumps(rules))
+
+
 class StateTests(unittest.TestCase):
     def test_completion_averages_regular_passes_only(self):
         s = state(lessons_completed=10)

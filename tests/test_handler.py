@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import os
 import sys
 import types
@@ -75,6 +76,10 @@ class FakeS3:
     def get_object(self, Bucket, Key):
         return {"Body": io.BytesIO(self.objects[(Bucket, Key)])}
 
+    def list_objects_v2(self, Bucket, Prefix):
+        keys = sorted(k for b, k in self.objects if b == Bucket and k.startswith(Prefix))
+        return {"Contents": [{"Key": k} for k in keys]} if keys else {}
+
 
 fake_boto3 = types.ModuleType("boto3")
 fake_boto3.client = lambda name: FakeS3()
@@ -82,7 +87,7 @@ fake_boto3.resource = lambda name: types.SimpleNamespace(
     Table=FakeTable, meta=types.SimpleNamespace(client=FakeDB()))
 sys.modules["boto3"] = fake_boto3
 os.environ.update(LESSONS_TABLE="lessons", STUDENTS_TABLE="students",
-                  RULES_BUCKET="config", RULES_KEY="rules/v1.json")
+                  RULES_BUCKET="config", RULES_PREFIX="rules/")
 sys.path.insert(0, str(ROOT / "src"))
 import core  # noqa: E402
 import handler  # noqa: E402
@@ -101,7 +106,6 @@ class HandlerTests(unittest.TestCase):
         handler.lessons = FakeTable("lessons")
         handler.students = FakeTable("students")
         handler.db = FakeDB(handler.lessons, handler.students)
-        handler._rules = None
         with (DATA / "students_progress.csv").open(encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 state = core.initial_state(row)
@@ -188,6 +192,36 @@ class HandlerTests(unittest.TestCase):
         handler.db.before_write = None
         upload("lessons/a.csv", self.L1001.read_bytes())
         self.assertEqual(handler.students.items["S-001"]["lessons_completed"], 10)
+
+
+    # --- rules versions ---
+
+    def add_rules(self, key, **changes):
+        rules = {**json.loads((DATA / "rules_v1.json").read_text()), **changes}
+        handler.s3.objects[("config", key)] = json.dumps(rules).encode()
+
+    def lesson(self, lesson_id, started_at):
+        text = self.L1001.read_text(encoding="utf-8")
+        text = text.replace("# lesson_id: L-1001", "# lesson_id: " + lesson_id)
+        return text.replace("# started_at: 2026-10-05T08:00:00Z", "# started_at: " + started_at).encode()
+
+    def test_new_rules_file_applies_from_its_date_without_a_redeploy(self):
+        self.add_rules("rules/v2.json", version="v2", effective_from="2026-11-01")
+        upload("lessons/oct.csv", self.lesson("L-OCT", "2026-10-31T23:59:59Z"))
+        upload("lessons/nov.csv", self.lesson("L-NOV", "2026-11-01T00:00:00Z"))
+        self.assertEqual(handler.lessons.items["L-OCT"]["rules_version"], "v1")
+        self.assertEqual(handler.lessons.items["L-NOV"]["rules_version"], "v2")
+
+    def test_broken_or_clashing_rules_files_are_skipped(self):
+        handler.s3.objects[("config", "rules/broken.json")] = b"{ not json"
+        # same effective_from as v1: the first file by name is used, the other is logged
+        self.add_rules("rules/v9.json", version="v9")
+        upload("lessons/a.csv", self.L1001.read_bytes())
+        self.assertEqual(handler.lessons.items["L-1001"]["rules_version"], "v1")
+
+    def test_lesson_before_any_rules_is_rejected(self):
+        upload("lessons/old.csv", self.lesson("L-OLD", "2026-09-30T10:00:00Z"))
+        self.assertEqual(handler.lessons.items, {})
 
 
 if __name__ == "__main__":
