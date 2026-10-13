@@ -64,18 +64,31 @@ resource "aws_iam_role" "lambda_exec" {
   })
 }
 
-# TODO: tighten before production. Wide open for now so nothing blocks the demo.
-resource "aws_iam_role_policy" "lambda_all" {
-  name = "${var.project_name}-lambda-all"
+locals {
+  function_name = "${var.project_name}-process-lesson"
+}
+
+# Least privilege: only what handler.py does. DynamoDB access is added with the tables.
+resource "aws_iam_role_policy" "lambda_access" {
+  name = "${var.project_name}-lambda-access"
   role = aws_iam_role.lambda_exec.id
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "*"
-      Resource = "*"
-    }]
+    Statement = [
+      {
+        Sid      = "ReadLessonsAndRules"
+        Effect   = "Allow"
+        Action   = "s3:GetObject"
+        Resource = ["${aws_s3_bucket.raw.arn}/incoming/*", "${aws_s3_bucket.raw.arn}/rules/*"]
+      },
+      {
+        Sid      = "WriteOwnLogs"
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "arn:aws:logs:${var.region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${local.function_name}:*"
+      },
+    ]
   })
 }
 
