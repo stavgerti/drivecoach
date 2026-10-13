@@ -68,7 +68,7 @@ locals {
   function_name = "${var.project_name}-process-lesson"
 }
 
-# Least privilege: only what handler.py does. DynamoDB access is added with the tables.
+# Least privilege: only what handler.py does
 resource "aws_iam_role_policy" "lambda_access" {
   name = "${var.project_name}-lambda-access"
   role = aws_iam_role.lambda_exec.id
@@ -81,6 +81,12 @@ resource "aws_iam_role_policy" "lambda_access" {
         Effect   = "Allow"
         Action   = "s3:GetObject"
         Resource = ["${aws_s3_bucket.raw.arn}/incoming/*", "${aws_s3_bucket.raw.arn}/rules/*"]
+      },
+      {
+        Sid      = "ReadWriteOwnTables"
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+        Resource = [aws_dynamodb_table.lessons.arn, aws_dynamodb_table.students.arn]
       },
       {
         Sid      = "WriteOwnLogs"
