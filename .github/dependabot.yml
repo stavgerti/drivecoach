@@ -1,0 +1,11 @@
+# Weekly pull requests that bump pinned versions; each PR runs the tests.
+version: 2
+updates:
+  - package-ecosystem: github-actions # the SHAs in .github/workflows
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: terraform # AWS provider versions in infra/
+    directories: [/infra, /infra/ci]
+    schedule:
+      interval: weekly
