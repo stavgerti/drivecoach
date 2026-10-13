@@ -19,24 +19,53 @@ STARTER_ORDER = [  # the order of scripts/upload_order.txt in the starter kit
     "CAR-01/2026-10-08/L-1015"]
 
 
-class ConditionFailed(Exception):
-    pass
-
-
 class FakeTable:
-    def __init__(self, key):
-        self.key, self.items = key, {}
-        self.meta = types.SimpleNamespace(client=types.SimpleNamespace(
-            exceptions=types.SimpleNamespace(ConditionalCheckFailedException=ConditionFailed)))
+    def __init__(self, name):
+        self.name, self.items = name, {}
+        self.key = "lesson_id" if name == "lessons" else "student_id"
 
-    def get_item(self, Key):
+    def get_item(self, Key, ConsistentRead=False):
         item = self.items.get(Key[self.key])
         return {"Item": item} if item is not None else {}
 
-    def put_item(self, Item, ConditionExpression=None):
-        if ConditionExpression and Item[self.key] in self.items:
-            raise ConditionFailed()
+    def put_item(self, Item):
         self.items[Item[self.key]] = Item
+
+
+class TransactionCanceled(Exception):
+    pass
+
+
+class FakeDB:
+    """transact_write_items over FakeTables: checks every condition, then writes all or none."""
+    exceptions = types.SimpleNamespace(TransactionCanceledException=TransactionCanceled)
+
+    def __init__(self, *tables):
+        self.tables = {table.name: table for table in tables}
+        self.before_write = None  # test hook, runs once just before the next transaction
+
+    def transact_write_items(self, TransactItems):
+        if self.before_write:
+            hook, self.before_write = self.before_write, None
+            hook()
+        puts = [write["Put"] for write in TransactItems]
+        for put in puts:
+            table = self.tables[put["TableName"]]
+            if not condition_holds(put, table.items.get(put["Item"][table.key])):
+                raise TransactionCanceled()
+        for put in puts:
+            table = self.tables[put["TableName"]]
+            table.items[put["Item"][table.key]] = put["Item"]
+
+
+def condition_holds(put, current):
+    expression = put["ConditionExpression"]
+    if expression == "attribute_not_exists(lesson_id)":
+        return current is None
+    if expression == "attribute_not_exists(version) OR version = :read":
+        read = put["ExpressionAttributeValues"][":read"]
+        return current is None or "version" not in current or current["version"] == read
+    raise AssertionError("condition the fake does not know: " + expression)
 
 
 class FakeS3:
@@ -50,7 +79,7 @@ class FakeS3:
 fake_boto3 = types.ModuleType("boto3")
 fake_boto3.client = lambda name: FakeS3()
 fake_boto3.resource = lambda name: types.SimpleNamespace(
-    Table=lambda table: FakeTable("lesson_id" if table == "lessons" else "student_id"))
+    Table=FakeTable, meta=types.SimpleNamespace(client=FakeDB()))
 sys.modules["boto3"] = fake_boto3
 os.environ.update(LESSONS_TABLE="lessons", STUDENTS_TABLE="students",
                   RULES_BUCKET="config", RULES_KEY="rules/v1.json")
@@ -69,8 +98,9 @@ class HandlerTests(unittest.TestCase):
     def setUp(self):
         handler.s3 = FakeS3()
         handler.s3.objects[("config", "rules/v1.json")] = (DATA / "rules_v1.json").read_bytes()
-        handler.lessons = FakeTable("lesson_id")
-        handler.students = FakeTable("student_id")
+        handler.lessons = FakeTable("lessons")
+        handler.students = FakeTable("students")
+        handler.db = FakeDB(handler.lessons, handler.students)
         handler._rules = None
         with (DATA / "students_progress.csv").open(encoding="utf-8") as f:
             for row in csv.DictReader(f):
@@ -107,6 +137,57 @@ class HandlerTests(unittest.TestCase):
         upload("lessons/b.csv", good.replace(b"\n0,", b"\n1,", 1))  # same id, other content
         self.assertEqual(len(handler.lessons.items), 1)
         self.assertEqual(handler.students.items["S-001"], before)
+
+
+    # --- transaction, retries and parallel invocations ---
+
+    L1001 = DATA / "lessons/CAR-01/2026-10-05/L-1001.csv"
+    L1002 = DATA / "lessons/CAR-01/2026-10-06/L-1002.csv"
+
+    def test_crash_at_the_write_leaves_nothing_and_a_retry_counts_once(self):
+        before = dict(handler.students.items["S-001"])
+
+        def crash():
+            raise RuntimeError("Lambda stopped")
+        handler.db.before_write = crash
+        with self.assertRaises(RuntimeError):
+            upload("lessons/a.csv", self.L1001.read_bytes())
+        self.assertEqual(handler.lessons.items, {})
+        self.assertEqual(handler.students.items["S-001"], before)
+
+        upload("lessons/a.csv", self.L1001.read_bytes())  # Lambda's retry of the event
+        upload("lessons/a.csv", self.L1001.read_bytes())  # and one more delivery of it
+        self.assertEqual(list(handler.lessons.items), ["L-1001"])
+        student = handler.students.items["S-001"]
+        self.assertEqual((student["lessons_completed"], student["version"]), (10, 1))
+
+    def test_parallel_lesson_of_the_same_student_is_not_lost(self):
+        # another invocation commits L-1002 between our read of S-001 and our write
+        handler.db.before_write = lambda: upload("lessons/b.csv", self.L1002.read_bytes())
+        upload("lessons/a.csv", self.L1001.read_bytes())
+        self.assertEqual(sorted(handler.lessons.items), ["L-1001", "L-1002"])
+        student = handler.students.items["S-001"]
+        self.assertEqual((student["lessons_completed"], student["version"]), (11, 2))
+
+    def test_same_file_processed_twice_in_parallel_counts_once(self):
+        handler.db.before_write = lambda: upload("lessons/copy.csv", self.L1001.read_bytes())
+        upload("lessons/a.csv", self.L1001.read_bytes())
+        self.assertEqual(list(handler.lessons.items), ["L-1001"])
+        self.assertEqual(handler.students.items["S-001"]["lessons_completed"], 10)
+
+    def test_gives_up_without_writing_then_succeeds_on_the_next_delivery(self):
+        def student_changes_again():
+            student = handler.students.items["S-001"]
+            student["version"] = student.get("version", 0) + 1
+            handler.db.before_write = student_changes_again
+        handler.db.before_write = student_changes_again
+        with self.assertRaises(RuntimeError):
+            upload("lessons/a.csv", self.L1001.read_bytes())
+        self.assertEqual(handler.lessons.items, {})
+
+        handler.db.before_write = None
+        upload("lessons/a.csv", self.L1001.read_bytes())
+        self.assertEqual(handler.students.items["S-001"]["lessons_completed"], 10)
 
 
 if __name__ == "__main__":

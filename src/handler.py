@@ -17,10 +17,12 @@ s3 = boto3.client("s3")
 dynamodb = boto3.resource("dynamodb")
 lessons = dynamodb.Table(os.environ["LESSONS_TABLE"])
 students = dynamodb.Table(os.environ["STUDENTS_TABLE"])
+db = dynamodb.meta.client  # for transactions; converts Python values like the tables do
 RULES_BUCKET = os.environ["RULES_BUCKET"]
 RULES_KEY = os.environ["RULES_KEY"]  # e.g. rules/v1.json; changing it switches version
 
 _rules = None  # loaded once per Lambda container, then reused
+MAX_ATTEMPTS = 5  # tries when another invocation changes the same student meanwhile
 
 
 def log(event, **fields):
@@ -71,24 +73,36 @@ def process_file(bucket, key):
     except (UnicodeDecodeError, core.BadLesson) as error:
         log("bad_file", file=key, reason=str(error))
         return
+    # 2-4 run again from the top if a parallel invocation got there first
+    fingerprint = core.fingerprint(text)
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if apply_lesson(key, headers, rows, fingerprint):
+            return
+        log("retrying", file=key, lesson_id=headers["lesson_id"], attempt=attempt)
+    # nothing was written; Lambda retries the whole event later
+    raise RuntimeError("student kept changing while processing " + key)
+
+
+def apply_lesson(key, headers, rows, fingerprint):
+    """One attempt. Returns False when a parallel write won and it must be redone."""
     lesson_id = headers["lesson_id"]
     student_id = headers["student_id"]
 
     # 2. Same lesson again? An identical retry is skipped, different content is a conflict
-    fingerprint = core.fingerprint(text)
-    existing = lessons.get_item(Key={"lesson_id": lesson_id}).get("Item")
+    existing = lessons.get_item(Key={"lesson_id": lesson_id}, ConsistentRead=True).get("Item")
     if existing is not None:
         if existing["fingerprint"] == fingerprint:
             log("duplicate_skipped", file=key, lesson_id=lesson_id)
         else:
             log("conflict", file=key, lesson_id=lesson_id)
-        return
+        return True
 
-    item = students.get_item(Key={"student_id": student_id}).get("Item")
+    item = students.get_item(Key={"student_id": student_id}, ConsistentRead=True).get("Item")
     if item is None:
         log("unknown_student", file=key, lesson_id=lesson_id, student_id=student_id)
-        return
+        return True
     before = from_dynamo(item)
+    version = before.pop("version", 0)  # bumped on every write of this student
 
     # 3. Metrics, rules, new student state
     rules = get_rules()
@@ -97,7 +111,7 @@ def process_file(bucket, key):
     after, result = core.apply_result(before, headers["lesson_type"], rule_result,
                                       metrics["lesson_score"], rules)
 
-    # 4. Store the lesson with its audit record, then the student's new state
+    # 4. Store the lesson with its audit record and the student's new state together
     lesson = {
         "lesson_id": lesson_id,
         "student_id": student_id,
@@ -114,15 +128,23 @@ def process_file(bucket, key):
         "state_after": after,
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
     }
+    writes = [{"Put": {
+        "TableName": lessons.name,
+        "Item": to_dynamo(lesson),
+        "ConditionExpression": "attribute_not_exists(lesson_id)",  # not stored meanwhile
+    }}]
+    if after != before:
+        writes.append({"Put": {
+            "TableName": students.name,
+            "Item": to_dynamo({**after, "version": version + 1}),
+            # nobody wrote this student since we read it
+            "ConditionExpression": "attribute_not_exists(version) OR version = :read",
+            "ExpressionAttributeValues": {":read": version},
+        }})
     try:
-        # the condition stops two copies uploaded at the same moment from both counting
-        lessons.put_item(Item=to_dynamo(lesson),
-                         ConditionExpression="attribute_not_exists(lesson_id)")
-    except lessons.meta.client.exceptions.ConditionalCheckFailedException:
-        log("duplicate_skipped", file=key, lesson_id=lesson_id)
-        return
-    # shortcut: two separate writes; a crash between them leaves the student
-    # un-updated. Level 2: one DynamoDB transaction for both.
-    students.put_item(Item=to_dynamo(after))
+        db.transact_write_items(TransactItems=writes)  # all or nothing
+    except db.exceptions.TransactionCanceledException:
+        return False
     log("lesson_processed", lesson_id=lesson_id, student_id=student_id,
         result=result, score=round(metrics["lesson_score"], 2))
+    return True
