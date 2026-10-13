@@ -70,6 +70,21 @@ resource "aws_iam_role_policy" "github_deploy" {
         Resource = "arn:aws:logs:us-east-1:${local.account}:log-group:/aws/lambda/${local.prefix}*"
       },
       {
+        Sid    = "Alarms"
+        Effect = "Allow"
+        Action = [
+          "cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms",
+          "cloudwatch:ListTagsForResource", "cloudwatch:TagResource", "cloudwatch:UntagResource",
+        ]
+        Resource = "arn:aws:cloudwatch:us-east-1:${local.account}:alarm:${local.prefix}*"
+      },
+      {
+        Sid      = "ReadAlarms" # read only; Terraform looks alarms up by name
+        Effect   = "Allow"
+        Action   = "cloudwatch:DescribeAlarms"
+        Resource = "*"
+      },
+      {
         Sid      = "ListLogGroups" # this API only works on "*"
         Effect   = "Allow"
         Action   = "logs:DescribeLogGroups"
