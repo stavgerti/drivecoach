@@ -169,12 +169,43 @@ Found while building:
 | No secrets in the repository | CI authenticates with OIDC; there are no access keys anywhere. Actions are pinned to commit SHAs; Dependabot proposes updates weekly. |
 | Personal data | Never in the repository (after `6adccbd`), never in DynamoDB, never in logs: log lines carry only ids, results and reasons. |
 
+## Observability
+
+Every log line from `handler.py` is one JSON object with an `event` field (`lesson_processed`, `duplicate_skipped`, `conflict`, `bad_file`, `unknown_student`, `retrying`) and only ids, results and reasons. Two CloudWatch alarms (`infra/alarms.tf`), both on 5-minute windows:
+
+| Alarm | Fires when | Source |
+|---|---|---|
+| `drivecoach-lambda-errors` | the function fails (crash, timeout, gave up after retries) | built-in Lambda `Errors` metric |
+| `drivecoach-rejected-files` | a file is malformed, conflicts with a stored lesson, or names an unknown student | a metric filter on the JSON log lines; these cases are handled, so they never count as Lambda errors |
+
+Checked live: uploading a malformed file put `drivecoach-rejected-files` into ALARM 33 seconds later.
+
+## Cost estimate
+
+200 cars, 3 lessons a day each: about **18,000 lessons a month**. Measured on this deployment: a lesson file is about 2 MB, a lesson takes about 1.5 seconds (2 seconds used below) at 256 MB, and a stored lesson is under 1 KB. Prices are us-east-1, on demand, checked on the AWS pricing pages and the Pricing API.
+
+| Item | Calculation | Per month |
+|---|---|---|
+| Lambda compute (arm64) | 18,000 x 2 s x 0.25 GB = 9,000 GB-s x $0.0000133334 | $0.12 |
+| Lambda requests | 18,000 x $0.20 per million | $0.004 |
+| S3 uploads (PUT) | 18,000 x $0.005 per 1,000 | $0.09 |
+| S3 reads (GET) | 18,000 x $0.0004 per 1,000 | $0.01 |
+| S3 storage | 36 GB added each month x $0.023 per GB-month | $0.41 in month 1, then +$0.83 each month |
+| DynamoDB writes | transactions cost double: 4 write units per lesson, 72,000 x $0.625 per million | $0.05 |
+| DynamoDB reads | 2 strongly consistent reads per lesson, 36,000 x $0.125 per million | $0.005 |
+| DynamoDB storage | about 18 MB a month (first 25 GB free) | $0.00 |
+| CloudWatch Logs | about 0.5 KB per lesson, 9 MB x $0.50 per GB | $0.005 |
+| CloudWatch alarms and custom metric | 2 x $0.10 + 1 x $0.30 | $0.50 |
+| **Total** | | **about $1.20 in month 1** |
+
+The Lambda free tier (1 million requests and 400,000 GB-seconds a month) would cover all of the Lambda line. The only cost that grows is keeping every raw file: after a year S3 holds about 430 GB, about $10 a month. Decisions are already in DynamoDB and old raw files are only needed for audits, so a lifecycle rule moving them to a Glacier storage class after a few months would remove most of that cost (it adds a small per-file transition charge, worth it for files kept long term).
+
 ## Known limitations
 
 - **Ordering.** A student's lessons are applied in arrival order, not `started_at` order. If a later lesson arrives first, that student's state can be wrong. The fix is to rebuild the student's state from all of their stored lessons, sorted by `started_at`, on every new lesson; it is the first Level 2 item below.
 - **Malformed files and conflicts** are only logged. Nothing stores them for a replay yet (dead letter queue, Level 2).
 - **The smoke test** proves the pipeline end to end with an INVALID lesson, which by design cannot change a student. State transitions are covered by the unit tests, by the real run above and by the one-off temporary-student check.
-- **No read API, alarms or cost estimate** yet: those are Level 2.
+- **No read API** yet (Level 2). The alarms have no notification target: they show in the CloudWatch console, and an SNS topic with email is the next step.
 
 ## With another week
 
