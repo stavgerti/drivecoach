@@ -7,7 +7,7 @@ variable "region" {
 variable "owner" {
   description = "Your name, used for tagging"
   type        = string
-  default     = "candidate"
+  default     = "stav"
 }
 
 variable "project_name" {
