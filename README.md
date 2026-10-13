@@ -146,7 +146,7 @@ The starter Terraform and script were committed unchanged first (`375d340`), so 
 | Instructor API key as a variable default, stored in SSM as plain `String` | The key is in every copy of the kit and in Terraform state | Removed. Treated as leaked: in production it would also be revoked wherever it was used (`8a1dcdd`) |
 | Local state, AWS provider 5 | CI cannot share state; outdated provider | S3 backend with native locking, provider 6 (`3f8c8e9`) |
 | No Lambda, tables or trigger | Nothing processed the files | Added (`3c0a8c1`, `c5b9020`) |
-| `students.csv` holds full names, national ids, dates of birth, phones and emails | Personal data in the repository | Only `students_progress.csv` (progress fields) is tracked (`6adccbd`). The synthetic file is still in two earlier commits; with real data I would purge the history and report it. Personal fields never reach DynamoDB or the logs. |
+| `students.csv` holds full names, national ids, dates of birth, phones and emails | Personal data in the repository | Only `students_progress.csv` (progress fields) is tracked (`6adccbd`). The synthetic file was added in `158c1b6` and removed in `6adccbd`, so it is still in the history between them; with real data I would purge the history and report it. Personal fields never reach DynamoDB or the logs. |
 
 In the data:
 
