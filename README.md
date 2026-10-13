@@ -2,7 +2,7 @@
 
 DriveCoach backend. When a car uploads a lesson file to S3, the system checks it, calculates the metrics, decides PASS, REVIEW, FAIL or INVALID, updates the student's progress and saves an audit record of the decision.
 
-This covers the Required level. It runs on AWS, built with Terraform, and deployed by GitHub Actions.
+This covers the Required level and parts of Levels 2 and 3. It runs on AWS, built with Terraform, and deployed by GitHub Actions.
 
 ## What I added beyond the Required level
 
