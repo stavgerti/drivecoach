@@ -91,12 +91,3 @@ resource "aws_iam_role_policy" "lambda_access" {
     ]
   })
 }
-
-# ---------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------
-resource "aws_ssm_parameter" "instructor_api_key" {
-  name  = "/${var.project_name}/instructor_api_key"
-  type  = "String"
-  value = var.instructor_api_key
-}

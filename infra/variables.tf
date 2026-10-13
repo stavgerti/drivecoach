@@ -15,9 +15,3 @@ variable "project_name" {
   type        = string
   default     = "drivecoach"
 }
-
-variable "instructor_api_key" {
-  description = "API key instructors use to call the read API"
-  type        = string
-  default     = "REMOVED"
-}
