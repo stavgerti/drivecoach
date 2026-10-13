@@ -2,7 +2,9 @@
 # GitHub Actions deploys with short-lived credentials (OIDC), no keys.
 # ---------------------------------------------------------------
 locals {
-  repo    = "stavgerti/drivecoach"
+  # GitHub's immutable subject: owner and repo ids, so a renamed or re-created
+  # repository with the same name cannot assume the role
+  repo    = "stavgerti@286260858/drivecoach@1416160263"
   prefix  = "drivecoach-" # everything the deploy may touch starts with this
   account = data.aws_caller_identity.current.account_id
 }
