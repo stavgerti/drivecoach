@@ -3,7 +3,7 @@ output "raw_bucket" {
 }
 
 output "lambda_role_arn" {
-  value = aws_iam_role.lambda_exec.arn
+  value = data.aws_iam_role.lambda_exec.arn
 }
 
 output "account_id" {

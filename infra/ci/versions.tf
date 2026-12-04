@@ -1,4 +1,5 @@
-# Applied once by hand, not by CI: the CI role must not be able to change itself.
+# Applied by an administrator, never by CI: it owns the CI role and the Lambda's
+# execution role, so a deploy cannot change either of them.
 terraform {
   required_version = ">= 1.10"
   required_providers {
