@@ -1,14 +1,23 @@
-# Stav Gerti
+# DriveCoach
 
-DriveCoach backend. When a car uploads a lesson file to S3, the system checks it, calculates the metrics, decides PASS, REVIEW, FAIL or INVALID, updates the student's progress and saves an audit record of the decision.
+[![ci-cd](https://github.com/stavgerti/drivecoach/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/stavgerti/drivecoach/actions/workflows/ci-cd.yml)
 
-This covers the Required level and parts of Levels 2 and 3. It runs on AWS, built with Terraform, and deployed by GitHub Actions.
+Serverless, event-driven backend that scores driving lessons recorded by in-car telemetry boxes.
 
-## What I added beyond the Required level
+Each car uploads a CSV of a lesson (50 samples a second, 15 to 30 minutes) to S3. A Lambda validates the file, computes the driving metrics, applies a versioned rule set to decide **PASS**, **REVIEW**, **FAIL** or **INVALID**, updates the student's progress through their training program, and stores a full audit record of the decision.
 
-- **From Level 2:** correct results when files arrive at the same time or out of order (I uploaded all 16 files in reverse order and got the same results), JSON logs with two CloudWatch alarms, and a monthly cost estimate.
-- **From Level 3:** a new rules version can be published without a redeploy (each rules file says from which day it applies), and the written part about late files and 100 times more cars.
-- **Not asked for:** a health check and a smoke test against AWS after every deploy, GitHub Actions pinned to exact commits with Dependabot for updates, and a test of the DynamoDB transaction on the real tables.
+**Stack:** Python · AWS Lambda · S3 · DynamoDB · CloudWatch · Terraform · GitHub Actions (OIDC)
+
+## Highlights
+
+- **Arrival order does not matter.** A student's progress is rebuilt from their starting state over all their lessons sorted by `started_at`, so files that arrive late, out of order or at the same time give the same result. Verified by uploading all 16 sample files in reverse order to AWS.
+- **Exactly-once effect.** Duplicate uploads are detected with a content fingerprint and skipped. A different file with a known `lesson_id` is flagged as a conflict and never overwrites the saved lesson.
+- **Atomic writes with optimistic locking.** The lesson, its audit record and the student's new state are written in one DynamoDB transaction, guarded by a version number and retried on conflict.
+- **Rules change without a redeploy.** Rule sets are versioned JSON files in S3, each with an `effective_from` date. Every lesson is judged by the rules in force on the day it happened.
+- **Fully auditable.** Every decision records the rules version, metrics, matched rules, result, and the student's state before and after.
+- **Secure by default.** Private encrypted storage, least-privilege IAM, no stored AWS keys (GitHub OIDC), actions pinned to commit SHAs, and no personal data in the database or logs.
+- **Infrastructure as code and continuous delivery.** One `terraform apply` builds everything. Every push to `main` is tested, deployed and verified against AWS with a health check and a smoke test.
+- **Cheap to run.** About **$1.25 a month** at 200 cars × 3 lessons a day.
 
 ## Architecture
 
@@ -16,31 +25,82 @@ This covers the Required level and parts of Levels 2 and 3. It runs on AWS, buil
 
 | Part | What it does and why |
 |---|---|
-| `src/core.py` | All the logic: reading the file, metrics, rules and student progress. It has no AWS code, so I can test it on my computer in seconds. |
-| `src/handler.py` | The Lambda. It reads the file from S3, calls `core.py` and saves the result in DynamoDB. |
-| S3 | The cars already upload files, so an upload is what starts the processing. The rules file is in the same bucket under `rules/`, not in the code. |
-| Lambda | Runs only when a file arrives. One lesson takes about 1 to 2 seconds and 141 MB of memory. |
-| DynamoDB | Two tables, paid per request: `lessons` (one row per lesson) and `students` (one row per student). |
-| Terraform | `infra/` builds the system. `infra/ci/` builds the role GitHub Actions uses. I apply that one by hand, so CI cannot change its own permissions. The Terraform state is in S3, with locking. |
+| `src/core.py` | All the business logic: parsing, metrics, rules and student progress. It has no AWS code, so it is tested locally in seconds. |
+| `src/handler.py` | The Lambda. It reads the file from S3, calls `core.py` and writes the result to DynamoDB. |
+| S3 | The cars already upload files, so an upload is the trigger. Rule sets live in the same bucket under `rules/`, not in the code. |
+| Lambda | Runs only when a file arrives. One lesson takes 1 to 2 seconds and about 141 MB of memory. |
+| DynamoDB | Two on-demand tables: `lessons` (one item per lesson) and `students` (one item per student). |
+| Terraform | `infra/` builds the system. `infra/ci/` builds the role GitHub Actions deploys with. It is applied by hand, so CI cannot change its own permissions. State is in S3 with native locking. |
 
-### What happens to one file
+### How one file is processed
 
-1. The Lambda reads the file and checks it. If the file is broken, it writes the reason to the log and stops. Nothing is saved.
-2. It makes a fingerprint of the file (a SHA-256 hash of everything except `uploaded_at`). If this `lesson_id` was already saved:
-   - same fingerprint: the same file was uploaded again, so it is skipped.
-   - different fingerprint: a different file with the same id. It is logged as a conflict and never overwrites the saved lesson.
-3. It calculates the metrics and checks the rules. Then it adds the lesson to the student's list of lessons, sorts the list by `started_at`, and calculates the student's progress again from the starting state. So the order in which files arrive does not matter: a late lesson lands in its right place.
-4. It saves the lesson (with the audit record) and the student's new progress in one DynamoDB transaction. Either both are saved or nothing is.
-   - The lesson is saved only if its `lesson_id` does not exist yet. So if two copies arrive at the same moment, only one counts.
-   - Every student has a `version` number. The student is saved only if the version did not change since I read it. So two lessons of the same student, processed at the same time, cannot overwrite each other.
-   - If the transaction is cancelled, the Lambda reads everything again and tries again, up to 5 times. After that it fails without saving anything, and Lambda retries the whole upload later.
-   - If the Lambda crashes in the middle, nothing is saved, so the retry processes the lesson normally.
+1. The Lambda parses and validates the file. If it is malformed, the reason is logged and nothing is saved.
+2. It fingerprints the file (SHA-256 of everything except `uploaded_at`). If the `lesson_id` already exists:
+   - same fingerprint: a retried upload, skipped.
+   - different fingerprint: a conflicting file, logged and never written.
+3. It computes the metrics and evaluates the rules. Then it inserts the lesson into the student's lesson list, sorts it by `started_at`, and replays the student's progress from the starting state. A late lesson lands in its correct place.
+4. It writes the lesson (with its audit record) and the student's new state in a single DynamoDB transaction:
+   - The lesson is written only if its `lesson_id` does not exist yet, so two concurrent copies count once.
+   - The student is written only if its `version` has not changed since it was read, so two lessons of the same student processed in parallel cannot overwrite each other.
+   - On a cancelled transaction the Lambda re-reads and retries, up to 5 times. After that it fails without writing, and Lambda retries the whole event later.
+   - If the Lambda crashes midway, nothing is written, so the retry processes the lesson normally.
 
-The audit record has everything needed to explain the decision later: the rules version, the metrics, which rules matched, the result, the student before and after, and the time.
+## Design decisions
 
-## Deploy and destroy
+1. An event needs at least 15 consecutive samples. A shorter run is sensor noise: it is not an event, and it neither breaks nor bridges the 50-sample gap between two events.
+2. Speeding means strictly more than `speed_limit_kmh + 5`, after converting mph to km/h (× 1.609344).
+3. Only 50 Hz files are accepted. The event rules count samples, so another rate would silently give wrong results. Rejecting it is safer.
+4. `final_score` is the average of the passed REGULAR lessons processed by the system. Lessons from before the system have no score.
+5. When a REVIEW exceeds `max_reviews`, the audit keeps `rule_result` REVIEW and the final `result` is FAIL. In the EXTENDED program, `review_count` still counts that last review.
+6. A FAIL does not change `next_lesson_type`.
+7. The lesson type is taken from the file header as is, not checked against the student's `next_lesson_type`.
+8. A retry is the same `lesson_id` with the same content (except `uploaded_at`). The same id with different content is a conflict: logged, not saved, not counted.
+9. A lesson of an unknown student is logged and not saved.
+10. Lessons are applied in `started_at` order whatever order the files arrive in, with `lesson_id` as a tie-breaker. INVALID lessons are not part of a student's history, because they never change a student.
+11. When a late lesson changes a student's progress, decisions already saved for later lessons are not rewritten: they show what was decided at the time. The new audit record lists the lessons it was placed before (`placed_before`), and the student's current state is always correct.
 
-Once per AWS account, by hand:
+## Versioned rules
+
+Every file in `rules/` in the bucket is one version of the rules, and says from which day it applies (`effective_from`). For every lesson, the Lambda uses the newest version whose `effective_from` is on or before the lesson's `started_at`.
+
+Publishing a new version is a file upload, with no deploy:
+
+```bash
+aws s3 cp rules_v2.json "s3://$(terraform -chdir=infra output -raw raw_bucket)/rules/v2.json"
+```
+
+- Lessons from that day on use v2. Older lessons, even if their file arrives late, keep the version that was in force when they happened.
+- Every audit record stores `rules_version`, and old rule files stay in S3, so any past decision can be explained.
+- The list of rule files is read on every lesson, so a new version takes effect immediately, at a cost of about 0.1 seconds per lesson (about $0.09 a month at 200 cars).
+- A malformed rules file, or two files starting on the same day, is skipped and logged as `bad_rules_file`, which raises the rejected-files alarm. A lesson from before the first rules version is rejected.
+- Terraform uploads v1 from `sample_data/rules_v1.json`. The tests cover a second version.
+
+## Security
+
+| Area | How |
+|---|---|
+| Storage | The S3 bucket blocks all public access, is encrypted (AES-256) and refuses non-HTTPS requests. DynamoDB is encrypted at rest. The Terraform state bucket is private, encrypted and versioned. |
+| Least privilege | The Lambda can read only `incoming/` and `rules/`, get and put items in its two tables, and write its own logs. The CI role can manage only `drivecoach-*` resources and pass roles only to Lambda. Its own name is outside that prefix, so it cannot escalate its permissions. |
+| No long-lived secrets | CI authenticates with GitHub OIDC, so there are no AWS access keys anywhere. The role trusts the repository's immutable owner and repo ids, not just its name, so a new repository with the same name cannot assume it. |
+| Supply chain | GitHub Actions are pinned to commit SHAs, and Dependabot proposes updates weekly. |
+| Personal data | Kept out of the repository, DynamoDB and the logs. Log lines carry only ids, results and reasons. |
+
+## Observability
+
+Every log line from `handler.py` is a JSON object with an `event` field (`lesson_processed`, `duplicate_skipped`, `conflict`, `bad_file`, `unknown_student`, `bad_rules_file`, `retrying`) and only ids, results and reasons.
+
+Two CloudWatch alarms (`infra/alarms.tf`), evaluated every 5 minutes:
+
+| Alarm | Fires when | How |
+|---|---|---|
+| `drivecoach-lambda-errors` | the Lambda fails (crash, timeout, or gave up after 5 retries) | Lambda's built-in error metric |
+| `drivecoach-rejected-files` | a lesson file is malformed, conflicts with a saved lesson or belongs to an unknown student, or a rules file is malformed | A metric filter on the JSON logs. These files are handled without an error, so the first alarm would not see them. |
+
+Tested on AWS: a malformed upload put `drivecoach-rejected-files` into ALARM 33 seconds later.
+
+## Deploy
+
+Once per AWS account, create the state bucket and the CI role:
 
 ```bash
 aws s3api create-bucket --region us-east-1 --bucket drivecoach-tfstate-<account-id>
@@ -49,51 +109,32 @@ terraform -chdir=infra/ci init
 terraform -chdir=infra/ci apply
 ```
 
-The bucket name is written in `infra/versions.tf` and `infra/ci/versions.tf`.
+The bucket name is set in `infra/versions.tf` and `infra/ci/versions.tf`.
 
-Deploy (one command, after `terraform -chdir=infra init`):
+Deploy and destroy are one command each (after `terraform -chdir=infra init`):
 
 ```bash
 terraform -chdir=infra apply
-```
-
-Destroy (one command):
-
-```bash
 terraform -chdir=infra destroy
 ```
 
-This does not delete `infra/ci` and the state bucket, on purpose. To remove them too: `terraform -chdir=infra/ci destroy`, then delete the bucket.
+`destroy` deliberately keeps `infra/ci` and the state bucket. To remove them too, run `terraform -chdir=infra/ci destroy` and delete the bucket.
 
-Every push to `main` deploys automatically (`.github/workflows/ci-cd.yml`):
+### CI/CD
+
+`.github/workflows/ci-cd.yml`:
 
 | Job | When | What |
 |---|---|---|
 | `test` | every pull request and push to `main` | unit tests, `terraform fmt -check`, `terraform validate` |
-| `deploy` | push to `main` | logs in to AWS with OIDC and runs `terraform apply` |
-| `verify` | after deploy | health check (Lambda, tables, rules file) and a smoke test |
+| `deploy` | push to `main` | assumes the deploy role with OIDC and runs `terraform apply` |
+| `verify` | after deploy | health check (Lambda, tables, rules file) and an end-to-end smoke test |
 
-The smoke test uploads a lesson that is 1 second long and waits for its result. A 1-second lesson is INVALID, and INVALID lessons never change a student. It also belongs to S-001, who is already COMPLETED, so even a PASS could not change that student. The test checks that the student did not change, then deletes the file and the saved lesson, even if the test failed. You can run it yourself: `./scripts/smoke_test.sh`.
-
-## Changing the rules (v2)
-
-The rules are not in the code. Every file in `rules/` in the bucket is one version of the rules, and each file says from which day it applies (`effective_from`). For every lesson, the Lambda uses the newest version whose `effective_from` is on or before the lesson's `started_at`.
-
-To publish v2, upload the file. There is no deploy:
-
-```bash
-aws s3 cp rules_v2.json "s3://$(terraform -chdir=infra output -raw raw_bucket)/rules/v2.json"
-```
-
-- Lessons from that day on use v2. Older lessons, even if their file arrives late, still use the version that was active when they happened.
-- Every audit record saves `rules_version`, and old rules files stay in S3, so any past decision can still be explained.
-- The Lambda reads the list of rules files for every lesson, so a new file is used right away. This adds about 0.1 seconds per lesson, and about $0.09 a month at 200 cars.
-- A broken rules file, or two files that start on the same day, is skipped and logged as `bad_rules_file`, and the rejected-files alarm goes off. A lesson from before the first rules file is rejected.
-- Terraform uploads v1 from `sample_data/rules_v1.json`. I did not add a real v2, because I don't know the school's new rules. The tests use a made-up v2.
+The smoke test uploads a 1-second lesson and waits for its result. A lesson that short is INVALID, and INVALID lessons never change a student, so the test is safe to run against live data. It checks that the student did not change, then deletes the file and the saved lesson even if the test failed. Run it with `./scripts/smoke_test.sh`.
 
 ## Run it
 
-There is no public URL at this level. The system starts when a lesson file is uploaded to the bucket (region `us-east-1`). With access to the account:
+The system starts when a lesson file lands in the bucket (region `us-east-1`):
 
 ```bash
 ./scripts/upload_lessons.sh "$(terraform -chdir=infra output -raw raw_bucket)"
@@ -103,9 +144,24 @@ aws dynamodb get-item --table-name drivecoach-students --key '{"student_id": {"S
 
 Every processed lesson writes one JSON line to the log group `/aws/lambda/drivecoach-process-lesson`.
 
-## Results
+## Tests
 
-I ran `scripts/upload_lessons.sh` against the deployment. It uploaded the 16 files in the field order, 5 seconds apart. The Lambda ran 16 times: 15 lessons processed, 1 duplicate skipped (`L-1007_retry1`), 0 errors.
+```bash
+python -m unittest discover -s tests
+```
+
+Standard library only (Python 3.14). `test_handler.py` uses in-memory fakes of S3 and DynamoDB, so the tests need no AWS account and no `boto3`.
+
+## Results on the sample data
+
+`sample_data/` holds 16 lesson files from 3 cars and 4 students. They cover the edge cases:
+
+- `L-1007_retry1.csv` is `L-1007` uploaded again 14 minutes later, identical except `uploaded_at`. Without duplicate detection, S-002 would get the lesson twice.
+- `L-1009`, `L-1010` and `L-1011` (CAR-03) report speed in mph.
+- `L-1014` is 8 minutes long, below the 15-minute minimum, so it is INVALID.
+- The upload order mixes cars and dates.
+
+Running `scripts/upload_lessons.sh` against the deployment (16 uploads, 5 seconds apart) gave 16 invocations: 15 lessons processed, 1 duplicate skipped, 0 errors.
 
 | Lesson | Student | Type | Result | Score |
 |---|---|---|---|---|
@@ -134,130 +190,61 @@ Final state of every student:
 | S-003 | EXTENDED | 7 | 0 | REGULAR | ACTIVE | |
 | S-004 | EXTENDED | 10 | 2 | REGULAR | INSTRUCTOR_REVIEW | |
 
-The tests check the same numbers: `tests/test_core.py` checks every result and final state above, and `tests/test_handler.py` runs the files through the Lambda code in the field order, in reverse and in a random order, and checks that the final states are the same.
+The unit tests assert the same numbers. `tests/test_handler.py` runs the files through the Lambda code in the original order, in reverse and in a random order, and checks that the final states match.
 
-After I made the order not matter, I deleted both tables, created them again, and uploaded the 16 files in **reverse** order. The results and the final states were exactly the same as the tables above. 10 lessons arrived after lessons that happened later, and each one was placed in its right spot (the audit record lists them in `placed_before`).
+On AWS, I then recreated both tables and uploaded the 16 files in **reverse** order. Results and final states were identical. 10 lessons arrived after lessons that happened later, and each was placed correctly (listed in the audit record's `placed_before`).
 
-I also tested the transaction on the real tables without touching the data above. I added a temporary student and uploaded a valid copy of `L-1001` with new ids. In one write, `lessons` got a PASS and the temporary student went from 0 to 1 lessons, version 1. Then I deleted the temporary data and checked that the 4 students and 15 lessons were exactly the same as before.
-
-## Assumptions
-
-1. An event needs at least 15 samples in a row. A shorter run is noise: it is not an event, and it does not break or connect the 50-sample gap between two events.
-2. Over the limit means strictly more than `speed_limit_kmh + 5`, after converting mph to km/h (x 1.609344).
-3. Only 50 Hz files are accepted. The event rules count samples, so a file with another rate would get wrong results. I reject it instead.
-4. `final_score` is the average of the REGULAR lessons that passed in this system. Lessons from before the system have no score.
-5. When a REVIEW goes over `max_reviews`, I save `rule_result` REVIEW and `result` FAIL. In EXTENDED, `review_count` keeps that last +1.
-6. A FAIL does not change `next_lesson_type`. The assignment does not say what it should be.
-7. The lesson type comes from the file header. I save it as it is and do not compare it to the student's `next_lesson_type`.
-8. A retry is the same `lesson_id` with the same content (except `uploaded_at`). The same id with different content is a conflict: logged, not saved, not counted.
-9. A lesson of an unknown student is logged and not saved.
-10. A broken file is logged and dropped. Keeping failed files to process again later is Level 2 (dead letter queue).
-11. Lessons are applied to a student in `started_at` order, as section 7 asks, whatever order the files arrive in. Two lessons with the same `started_at` are ordered by `lesson_id`. INVALID lessons are not in the student's lesson list, because they never change a student.
-12. When a late lesson changes the progress, the decisions already saved for later lessons are not rewritten: they show what was decided at that time. The new audit record lists the lessons it was placed before (`placed_before`), and the student's state is always the correct one.
-
-## What I found and changed in the starter kit
-
-First I committed the starter Terraform and script exactly as I got them (`375d340`), so every fix below is a separate commit.
-
-| What I found | Why it is a problem | What I did |
-|---|---|---|
-| The bucket had all four public access blocks turned off, and a policy that let anyone download every lesson | Student ids, instructor ids and driving data open to the whole internet | Made it private, with encryption and HTTPS only (`63ab6fc`) |
-| The Lambda role allowed `Action: *` on `Resource: *` ("TODO: tighten before production") | Anyone who breaks into the function controls the whole AWS account | It can now only read `incoming/` and `rules/`, get and put rows in its two tables, and write its own logs (`6fe0b3b`) |
-| An instructor API key written as a Terraform default, saved in SSM as plain text | The key is in every copy of the starter kit and in the Terraform state | Deleted it. I treat it as leaked: in a real system I would also disable it everywhere it was used (`8a1dcdd`) |
-| Terraform state on the local disk, AWS provider version 5 | CI cannot share the state; old provider | State in S3 with locking, provider 6 (`3f8c8e9`) |
-| No Lambda, no tables, no trigger | Nothing processed the files | Added them (`3c0a8c1`, `c5b9020`) |
-| `students.csv` has full names, national ids, birth dates, phones and emails | Personal data in the repository | The repository now has only `students_progress.csv`, with the progress fields (`6adccbd`). The old file was added in `158c1b6` and removed in `6adccbd`, so it is still in the commits between them. The data is fake; with real data I would clean the git history and report it. Personal data never gets to DynamoDB or the logs. |
-
-In the data:
-
-- `L-1007_retry1.csv` is `L-1007` uploaded again 14 minutes later. It is the same except `uploaded_at`. Without the duplicate check, S-002 would get this lesson twice.
-- `L-1009`, `L-1010` and `L-1011` (CAR-03) have the speed in mph.
-- `L-1014` is 8 minutes long, less than the 15-minute minimum, so it is INVALID.
-- The upload order mixes cars and dates. For each student it happens to be in time order.
-
-Found while building:
-
-- The first deploy from GitHub Actions was refused. GitHub now sends the repository's owner and repo ids in the OIDC token (`repo:owner@id/name@id`). I changed the role to trust those ids. This is also safer: a new repository with the same name cannot use the role (`56c1a96`).
-- On Windows, git changed `rules_v1.json` to CRLF line endings, and in CI it was LF. So every deploy uploaded the file again. Now all text files are LF, and a deploy from my computer and from CI are the same (`68669b3`).
-
-## Security
-
-| Requirement | How |
-|---|---|
-| Private, encrypted storage | The S3 bucket blocks public access, is encrypted (AES-256) and refuses requests without HTTPS. DynamoDB is encrypted by default. The state bucket is private, encrypted and versioned. |
-| Only the permissions needed | The Lambda can read two folders and get/put rows in two tables. The CI role can manage only resources named `drivecoach-*`, can give a role only to Lambda, and its own name does not start with `drivecoach-`, so it cannot change itself. Only `main` of this repository can use it. |
-| No secrets in the repository | CI logs in with OIDC, so there are no access keys anywhere. GitHub Actions are pinned to exact commits (SHA), and Dependabot opens a pull request every week when there is an update. |
-| Personal data | Not in the repository (since `6adccbd`), not in DynamoDB, not in the logs. Log lines have only ids, results and reasons. |
-
-## Logs and alarms
-
-Every log line from `handler.py` is one JSON object with an `event` field (`lesson_processed`, `duplicate_skipped`, `conflict`, `bad_file`, `unknown_student`, `bad_rules_file`, `retrying`), plus ids, results and reasons only.
-
-There are two CloudWatch alarms (`infra/alarms.tf`). Each one checks every 5 minutes:
-
-| Alarm | Goes off when | How |
-|---|---|---|
-| `drivecoach-lambda-errors` | the Lambda fails (crash, timeout, or gave up after 5 tries) | AWS counts Lambda errors by itself |
-| `drivecoach-rejected-files` | a lesson file is broken, conflicts with a saved lesson, or has an unknown student, or a rules file is broken | A metric filter counts these lines in the JSON log. The Lambda handles these files without failing, so the first alarm would not see them. |
-
-I tested it on AWS: I uploaded a broken file and `drivecoach-rejected-files` went into ALARM 33 seconds later.
+I also tested the transaction on the live tables without touching the data above: a temporary student and a copy of `L-1001` with new ids produced, in one write, a PASS in `lessons` and the student going from 0 to 1 lessons at version 1. The temporary data was then removed and the 4 students and 15 lessons verified unchanged.
 
 ## Cost estimate
 
-200 cars x 3 lessons a day is about **18,000 lessons a month**. I measured on my deployment: a lesson file is about 2 MB, processing takes about 1.5 seconds (I used 2 seconds below to be safe) with 256 MB of memory, and a saved lesson is less than 1 KB. Prices are for us-east-1, on demand, from the AWS pricing pages and the AWS Pricing API.
+200 cars × 3 lessons a day is about **18,000 lessons a month**. Measured on the deployment: a lesson file is about 2 MB, processing takes about 1.5 seconds (2 seconds used below) at 256 MB, and a saved lesson is under 1 KB. Prices are us-east-1 on-demand, from the AWS pricing pages and Pricing API.
 
 | Item | Calculation | Per month |
 |---|---|---|
-| Lambda run time (arm64) | 18,000 x 2 s x 0.25 GB = 9,000 GB-s x $0.0000133334 | $0.12 |
-| Lambda requests | 18,000 x $0.20 per million | $0.004 |
-| S3 uploads (PUT) | 18,000 x $0.005 per 1,000 | $0.09 |
-| S3 reads (GET) | 18,000 x $0.0004 per 1,000 | $0.01 |
-| S3 storage | 36 GB more every month x $0.023 per GB | $0.41 in the first month, then $0.83 more every month |
-| DynamoDB writes | a transaction costs double, and the student row grows with its lesson list: about 8 write units per lesson, 144,000 x $0.625 per million | $0.09 |
-| DynamoDB reads | 2 reads per lesson, 36,000 x $0.125 per million | $0.005 |
-| DynamoDB storage | about 18 MB a month (the first 25 GB are free) | $0.00 |
-| CloudWatch Logs | about 0.5 KB per lesson, 9 MB x $0.50 per GB | $0.005 |
-| CloudWatch alarms and the custom metric | 2 x $0.10 + 1 x $0.30 | $0.50 |
+| Lambda compute (arm64) | 18,000 × 2 s × 0.25 GB = 9,000 GB-s × $0.0000133334 | $0.12 |
+| Lambda requests | 18,000 × $0.20 per million | $0.004 |
+| S3 uploads (PUT) | 18,000 × $0.005 per 1,000 | $0.09 |
+| S3 reads (GET) | 18,000 × $0.0004 per 1,000 | $0.01 |
+| S3 storage | 36 GB more every month × $0.023 per GB | $0.41 in the first month, then $0.83 more every month |
+| DynamoDB writes | transactions cost double and the student item grows with its history: about 8 WCU per lesson, 144,000 × $0.625 per million | $0.09 |
+| DynamoDB reads | 2 reads per lesson, 36,000 × $0.125 per million | $0.005 |
+| DynamoDB storage | about 18 MB a month (first 25 GB free) | $0.00 |
+| CloudWatch Logs | about 0.5 KB per lesson, 9 MB × $0.50 per GB | $0.005 |
+| CloudWatch alarms and custom metric | 2 × $0.10 + 1 × $0.30 | $0.50 |
 | **Total** | | **about $1.25 in the first month** |
 
-The Lambda free tier (1 million requests and 400,000 GB-seconds a month) would cover all the Lambda cost. The only cost that keeps growing is keeping every raw file: after a year S3 has about 430 GB, about $10 a month. The decisions are already in DynamoDB, and old raw files are only needed for audits. So a lifecycle rule that moves files to Glacier after a few months would remove most of this cost. (Moving each file has a small charge, so it is worth it for files kept a long time.)
+The Lambda free tier would cover all Lambda cost. The only cost that keeps growing is the raw files: after a year S3 holds about 430 GB, about $10 a month. Decisions are already in DynamoDB and old raw files are needed only for audits, so a lifecycle rule moving them to Glacier after a few months would remove most of it.
 
-## Thinking: files hours late, and 100 times more cars
+## Scaling
 
-**Files that arrive hours late.** The result of a lesson (metrics, PASS or FAIL) only depends on its own file, so it is correct no matter when the file arrives. The student's progress depends on the order, so I calculate it again from the starting state on every lesson, going through all the student's lessons sorted by `started_at`. The student's row keeps their starting state and a short list of their lessons for this. A late file therefore gives the right progress, and the rules used are the ones in force on the lesson's day.
+**Late files.** A lesson's result depends only on its own file, so it is correct whenever it arrives. Progress depends on order, so it is replayed in `started_at` order on every lesson, using the rules in force on the lesson's day. Two product questions remain open:
+- A late lesson can change an earlier outcome, for example take away COMPLETED. That should not happen silently: the new audit record should name the decision it supersedes, and the instructor should be notified.
+- Whether a late lesson should be judged by the rules of the day it happened (the current behavior) or the day it arrived.
 
-Late files still raise two questions I would ask the school:
-- A late lesson can change something we already decided, for example a student who was already COMPLETED. I would not change it silently. The new audit record should say which decision it replaces, and the instructor should get a notice.
-- A late lesson should be checked with the rules that were active when the lesson happened, not when the file was uploaded.
+**100 times more cars.** That is 20,000 cars and about 1.8 million lessons a month, arriving in bursts when lessons end. Lambda and DynamoDB scale on their own, and every student is one small item. Three things would change:
+- An SQS FIFO queue between S3 and the Lambda, grouped by student, so each student's lessons are processed one at a time while different students run in parallel. Failed messages go to a dead-letter queue for replay.
+- Raw files grow by about 3.6 TB a month, so archiving to Glacier becomes necessary.
+- Reserved concurrency on the Lambda, so an upload burst does not exhaust the account's limit.
 
-**100 times more cars.** That is 20,000 cars and about 1.8 million lessons a month, and many of them arrive at the same time when lessons end. Lambda and DynamoDB grow on their own, and every student is one small row, so the database is not a problem. I would change three things:
-- Put an SQS FIFO queue between S3 and the Lambda, grouped by student. Then the lessons of one student are processed one at a time and in order, while different students run in parallel. Files that fail go to a dead letter queue and can be sent again.
-- The raw files grow by about 3.6 TB a month, so moving old files to Glacier becomes a must.
-- Limit how many Lambdas run at once, so a burst of uploads does not use the whole account's limit.
+Running costs would still be tens of dollars a month (about $12 Lambda, $9 S3 uploads, $5 DynamoDB).
 
-The other costs would still be tens of dollars a month (about $12 Lambda, $9 S3 uploads, $5 DynamoDB).
+## Lessons learned
+
+- **GitHub's OIDC subject changed.** The first deploy from Actions was refused: GitHub now sends the owner and repo ids in the token subject (`repo:owner@id/name@id`). Trusting those ids fixed it, and is safer than trusting the name alone.
+- **Line endings caused redeploys.** On Windows, git checked out `rules_v1.json` with CRLF, while CI had LF, so every deploy re-uploaded the file. Forcing LF for all text files (`.gitattributes`) made local and CI deploys identical.
 
 ## Known limitations
 
-- **The student's row grows** with one short entry (about 170 bytes) per lesson. That is fine for hundreds of lessons per student (a DynamoDB row can be 400 KB), but a student with thousands of lessons would need the list moved to its own table.
-- **Broken files and conflicts** are only logged. They are not kept anywhere to process again later (dead letter queue, Level 2).
-- **The smoke test** uses an INVALID lesson, on purpose, so it never changes a real student. The progress logic is tested by the unit tests, by the real run above and by the temporary-student test.
-- **No read API** yet (Level 2). The alarms do not send emails yet: you see them in the CloudWatch console. The next step is an SNS topic with email.
+- **Student items grow** by about 170 bytes per lesson. That is fine for hundreds of lessons per student (an item can be 400 KB), but thousands would need the history in its own table.
+- **Rejected files are only logged.** They are not kept for reprocessing yet (dead-letter queue).
+- **The smoke test** uses an INVALID lesson on purpose, so it never changes a real student. Progress logic is covered by the unit tests, the real run above and the temporary-student test.
+- **No read API yet**, and alarms are visible in the CloudWatch console but do not notify anyone. The next step is an SNS topic with email.
 
-## With another week
+## Roadmap
 
-These are the things I would do next. Each one needs real design work, not just more code.
-
-- **An API for instructors, with real permissions.** Every instructor logs in (for example with Cognito) and sees only their own students, based on the `instructor_id` of the lessons, with no personal data in the answers. The hard part is deciding who may see what, not the endpoints.
-- **Checking that the sensor data makes sense.** Today I check that a file is valid, not that it is believable. A broken box can send an acceleration of 50 m/s², time that jumps, or a speed that goes from 0 to 120 in one sample, and the student would fail because of the hardware. I would detect suspicious lessons and send them to an instructor instead of scoring them. This needs a good look at real data to choose the limits.
-- **"What would change" before switching rules.** Before the school turns on v2, run all past lessons through v2 and show the result, for example "12 students would move from PASS to REVIEW". This uses what is already built: rules by version and rebuilding a student's state.
-- **Telling the instructor when a decision changes later.** A late lesson can now change a student's progress, even take away COMPLETED. The system calculates it correctly, but nobody is told. I would detect that change and notify the instructor, after agreeing with the school what should happen in that case.
-- **A real load test at 100 times the size.** The Thinking section says what I would change for 20,000 cars, but I did not test it. I would send about 1.8 million synthetic lessons, measure time, cost and what breaks, and add the SQS queue with a dead letter queue that this scale needs.
-
-## Tests
-
-```bash
-python -m unittest discover -s tests
-```
-
-Only the Python 3.14 standard library. `test_handler.py` uses fake S3 and DynamoDB in memory, so the tests need no AWS account and no `boto3`.
+- **Instructor API with real authorization.** Instructors sign in (for example with Cognito) and see only their own students, based on the lessons' `instructor_id`, with no personal data in responses.
+- **Plausibility checks on sensor data.** Today a file is checked for validity, not believability. A faulty box can report 50 m/s² acceleration, jumping timestamps or 0 to 120 km/h in one sample, and the student would fail because of the hardware. Suspicious lessons should go to an instructor instead of being scored.
+- **Rules impact preview.** Before switching to a new rules version, replay past lessons through it and show the impact, for example "12 students would move from PASS to REVIEW". This builds on versioned rules and state replay, which already exist.
+- **Notify on changed outcomes.** Detect when a late lesson changes a student's progress and notify the instructor.
+- **Load test at 100× scale.** Send about 1.8 million synthetic lessons, measure latency, cost and failure points, and add the SQS queue and dead-letter queue that scale needs.
