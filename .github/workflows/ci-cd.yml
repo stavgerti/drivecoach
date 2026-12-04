@@ -1,10 +1,12 @@
 name: ci-cd
 
-# test on every push and pull request; deploy and verify only from main
+# test on every push and pull request; deploy and verify only when started
+# by hand (Actions > ci-cd > Run workflow), and only from main
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -41,7 +43,7 @@ jobs:
 
   deploy:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read

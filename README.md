@@ -1,6 +1,6 @@
 # DriveCoach
 
-[![ci-cd](https://github.com/stavgerti/drivecoach/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/stavgerti/drivecoach/actions/workflows/ci-cd.yml)
+[![ci-cd](https://github.com/stavgerti/drivecoach/actions/workflows/ci-cd.yml/badge.svg?event=push)](https://github.com/stavgerti/drivecoach/actions/workflows/ci-cd.yml)
 
 Serverless, event-driven backend that scores driving lessons recorded by in-car telemetry boxes.
 
@@ -16,7 +16,7 @@ Each car uploads a CSV of a lesson (50 samples a second, 15 to 30 minutes) to S3
 - **Rules change without a redeploy.** Rule sets are versioned JSON files in S3, each with an `effective_from` date. Every lesson is judged by the rules in force on the day it happened.
 - **Fully auditable.** Every decision records the rules version, metrics, matched rules, result, and the student's state before and after.
 - **Secure by default.** Private encrypted storage, least-privilege IAM, no stored AWS keys (GitHub OIDC), actions pinned to commit SHAs, and no personal data in the database or logs.
-- **Infrastructure as code and continuous delivery.** One `terraform apply` builds everything. Every push to `main` is tested, deployed and verified against AWS with a health check and a smoke test.
+- **Infrastructure as code and continuous delivery.** One `terraform apply` builds everything. Every push is tested, and a one-click deploy from `main` applies Terraform and verifies the live system with a health check and a smoke test.
 - **Cheap to run.** About **$1.25 a month** at 200 cars × 3 lessons a day.
 
 ## Architecture
@@ -127,8 +127,10 @@ terraform -chdir=infra destroy
 | Job | When | What |
 |---|---|---|
 | `test` | every pull request and push to `main` | unit tests, `terraform fmt -check`, `terraform validate` |
-| `deploy` | push to `main` | assumes the deploy role with OIDC and runs `terraform apply` |
+| `deploy` | started by hand on `main` (Actions → ci-cd → Run workflow) | assumes the deploy role with OIDC and runs `terraform apply` |
 | `verify` | after deploy | health check (Lambda, tables, rules file) and an end-to-end smoke test |
+
+Deploys are manual so that the repository's checks do not depend on a live AWS account.
 
 The smoke test uploads a 1-second lesson and waits for its result. A lesson that short is INVALID, and INVALID lessons never change a student, so the test is safe to run against live data. It checks that the student did not change, then deletes the file and the saved lesson even if the test failed. Run it with `./scripts/smoke_test.sh`.
 
