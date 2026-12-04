@@ -1,6 +1,5 @@
-# DriveCoach starter infrastructure
-# Written by the previous engineer before they left. It was used for a quick demo.
-# Extend it, change it, or replace it as you see fit.
+# DriveCoach infrastructure: the raw lessons bucket and shared resources.
+# The Lambda is in lambda.tf, the tables in tables.tf and the alarms in alarms.tf.
 
 data "aws_caller_identity" "current" {}
 

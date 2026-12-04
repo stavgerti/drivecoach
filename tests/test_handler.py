@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "sample_data"
-STARTER_ORDER = [  # the order of scripts/upload_order.txt in the starter kit
+FIELD_ORDER = [  # the order of scripts/upload_order.txt, as the boxes uploaded the files
     "CAR-01/2026-10-05/L-1001", "CAR-02/2026-10-05/L-1004", "CAR-03/2026-10-05/L-1009",
     "CAR-01/2026-10-05/L-1012", "CAR-01/2026-10-06/L-1002", "CAR-02/2026-10-06/L-1005",
     "CAR-03/2026-10-06/L-1010", "CAR-01/2026-10-06/L-1013", "CAR-02/2026-10-06/L-1006",
@@ -113,8 +113,8 @@ class HandlerTests(unittest.TestCase):
                         "initial": state, "lessons": []}
                 handler.students.put_item(Item=handler.to_dynamo(item))
 
-    def test_starter_upload_order_gives_the_expected_results(self):
-        for name in STARTER_ORDER:
+    def test_field_upload_order_gives_the_expected_results(self):
+        for name in FIELD_ORDER:
             upload("lessons/" + name + ".csv", (DATA / "lessons" / (name + ".csv")).read_bytes())
 
         results = {k: v["result"] for k, v in handler.lessons.items.items()}
@@ -233,7 +233,7 @@ class HandlerTests(unittest.TestCase):
 
     def test_any_upload_order_gives_the_same_final_states(self):
         expected = None
-        for order in (STARTER_ORDER, STARTER_ORDER[::-1], random.Random(7).sample(STARTER_ORDER, 16)):
+        for order in (FIELD_ORDER, FIELD_ORDER[::-1], random.Random(7).sample(FIELD_ORDER, 16)):
             self.setUp()
             for name in order:
                 upload("lessons/" + name + ".csv", (DATA / "lessons" / (name + ".csv")).read_bytes())

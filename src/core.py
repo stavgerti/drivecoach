@@ -127,7 +127,7 @@ def count_events(flags, min_run=15, merge_gap=50):
 
 
 def compute_metrics(headers, rows):
-    """The nine metrics of section 5; speeds are converted to km/h here."""
+    """The nine lesson metrics; speeds are converted to km/h here."""
     rate = float(headers["sample_rate_hz"])
     if headers["speed_unit"] == "mph":
         factor = MPH_TO_KMH
@@ -227,7 +227,7 @@ def utc_time(started_at):
     """started_at as a UTC time, so lessons sort correctly whatever offset they were written in."""
     when = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)  # the assignment says started_at is UTC
+        when = when.replace(tzinfo=timezone.utc)  # started_at is written in UTC
     return when.astimezone(timezone.utc)
 
 
