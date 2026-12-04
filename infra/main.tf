@@ -50,56 +50,30 @@ resource "aws_s3_bucket_policy" "raw_tls_only" {
 # ---------------------------------------------------------------
 # Execution role for the processing Lambda
 # ---------------------------------------------------------------
-resource "aws_iam_role" "lambda_exec" {
+# The role and its policy belong to infra/ci, which only an administrator
+# applies, so a deploy from CI cannot change what the Lambda may do. This
+# configuration only looks the role up by name.
+data "aws_iam_role" "lambda_exec" {
   name = "${var.project_name}-lambda-exec"
+}
 
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "lambda.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
+# Deployments made before the move had the role in this state. Forget it here
+# without deleting it; infra/ci imports it (see "Migrating an existing
+# deployment" in the README). On a fresh deployment these blocks do nothing.
+removed {
+  from = aws_iam_role.lambda_exec
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = aws_iam_role_policy.lambda_access
+  lifecycle {
+    destroy = false
+  }
 }
 
 locals {
   function_name = "${var.project_name}-process-lesson"
-}
-
-# Least privilege: only what handler.py does
-resource "aws_iam_role_policy" "lambda_access" {
-  name = "${var.project_name}-lambda-access"
-  role = aws_iam_role.lambda_exec.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "ReadLessonsAndRules"
-        Effect   = "Allow"
-        Action   = "s3:GetObject"
-        Resource = ["${aws_s3_bucket.raw.arn}/incoming/*", "${aws_s3_bucket.raw.arn}/rules/*"]
-      },
-      {
-        Sid       = "ListRulesVersions"
-        Effect    = "Allow"
-        Action    = "s3:ListBucket"
-        Resource  = aws_s3_bucket.raw.arn
-        Condition = { StringLike = { "s3:prefix" = ["rules/*"] } }
-      },
-      {
-        Sid      = "ReadWriteOwnTables"
-        Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
-        Resource = [aws_dynamodb_table.lessons.arn, aws_dynamodb_table.students.arn]
-      },
-      {
-        Sid      = "WriteOwnLogs"
-        Effect   = "Allow"
-        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-        Resource = "arn:aws:logs:${var.region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${local.function_name}:*"
-      },
-    ]
-  })
 }

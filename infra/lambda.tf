@@ -23,7 +23,7 @@ resource "aws_cloudwatch_log_group" "lambda" {
 
 resource "aws_lambda_function" "process" {
   function_name    = local.function_name
-  role             = aws_iam_role.lambda_exec.arn
+  role             = data.aws_iam_role.lambda_exec.arn
   runtime          = "python3.14"
   architectures    = ["arm64"]
   handler          = "handler.handler"
@@ -41,7 +41,7 @@ resource "aws_lambda_function" "process" {
     }
   }
 
-  depends_on = [aws_cloudwatch_log_group.lambda, aws_iam_role_policy.lambda_access, aws_s3_object.rules_v1]
+  depends_on = [aws_cloudwatch_log_group.lambda, aws_s3_object.rules_v1]
 }
 
 resource "aws_lambda_permission" "s3" {
